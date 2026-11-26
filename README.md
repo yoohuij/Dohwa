@@ -33,7 +33,13 @@ py -m venv .venv
 - 패키지: `requirements.txt`로 설치
 - 봇 초대 범위: `bot`, `applications.commands`
 
-현재 기본 기능에는 Server Members Intent나 Message Content Intent가 필요하지 않습니다.
+기존 기능에는 Server Members Intent나 Message Content Intent가 필요하지 않습니다. `/닉네임초기화`에는 Server Members Intent가 필요합니다.
+
+## 서버 닉네임 초기화
+
+- 서버장 또는 도화 소유자가 `/닉네임초기화`를 실행하고 **초기화** 버튼을 누르면, 일반 멤버의 서버 닉네임을 지워 기본 Discord 표시 이름으로 되돌립니다.
+- Discord Developer Portal에서 도화의 **Bot → Server Members Intent**를 켜고, 호스팅 환경 변수 또는 `.env`에 `DISCORD_MEMBERS_INTENT=1`을 설정합니다. 서버에서 도화에 **닉네임 관리** 권한도 부여해야 합니다.
+- 별도 닉네임이 없는 멤버와 봇 계정은 건너뜁니다. 봇은 실제 서버 소유자와 봇보다 역할이 같거나 높은 멤버의 닉네임을 변경할 수 없습니다. 결과는 명령 실행자에게 표시합니다.
 
 ## 명령어와 버튼 권한
 

@@ -8,6 +8,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
+from nickname_reset import register as register_nickname_reset
 from profile_card import ProfileStore, register as register_profile
 
 
@@ -30,8 +31,10 @@ class DohwaCommandTree(app_commands.CommandTree):
 
 
 class DohwaBot(discord.Client):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+    def __init__(self, *, members_intent=False):
+        intents = discord.Intents.default()
+        intents.members = members_intent
+        super().__init__(intents=intents)
         self.away = None
         self.activity_tracker = None
         self.profile_store = None
@@ -85,7 +88,8 @@ class DohwaBot(discord.Client):
         logging.getLogger("dohwa").info("도화 로그인 완료: %s (%s)", self.user, self.user.id)
 
 
-bot = DohwaBot()
+load_dotenv(Path(__file__).resolve().with_name(".env"))
+bot = DohwaBot(members_intent=os.getenv("DISCORD_MEMBERS_INTENT") == "1")
 
 
 @bot.tree.command(name="핑", description="·")
@@ -205,10 +209,10 @@ async def sync_permissions(interaction: discord.Interaction):
 
 register_away(bot)
 register_profile(bot)
+register_nickname_reset(bot)
 
 
 def main():
-    load_dotenv(Path(__file__).resolve().with_name(".env"))
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token or token == "여기에_봇_토큰을_입력하세요":
         raise SystemExit(".env 또는 호스팅 환경 변수의 DISCORD_TOKEN에 도화봇 토큰을 입력해주세요.")
