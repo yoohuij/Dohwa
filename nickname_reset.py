@@ -77,7 +77,7 @@ def register(bot):
         bot_member = guild.me
         if not bot.intents.members:
             await interaction.response.send_message(
-                '전체 서버원 조회를 위해 Server Members Intent와 DISCORD_MEMBERS_INTENT=1을 설정해 주세요.',
+                '전체 서버원 조회를 위해 개발자 포털의 Server Members Intent를 켜고 최신 도화 코드를 실행해 주세요.',
                 ephemeral=True,
             )
             return

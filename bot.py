@@ -39,9 +39,9 @@ class DohwaCommandTree(app_commands.CommandTree):
 
 
 class DohwaBot(discord.Client):
-    def __init__(self, *, members_intent=False):
+    def __init__(self):
         intents = discord.Intents.default()
-        intents.members = members_intent
+        intents.members = True
         intents.message_content = True
         intents.voice_states = True
         super().__init__(intents=intents)
@@ -107,7 +107,7 @@ class DohwaBot(discord.Client):
 
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
-bot = DohwaBot(members_intent=os.getenv("DISCORD_MEMBERS_INTENT") == "1")
+bot = DohwaBot()
 
 
 @bot.tree.command(name="핑", description="·")
