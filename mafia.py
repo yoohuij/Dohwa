@@ -1,0 +1,2043 @@
+from random import randrange
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Role:
+    id: str
+    name: str
+
+
+ROLES: dict[str, Role] = {
+    "mafia": Role(id="mafia", name="마피아"),
+    "police": Role(id="police", name="경찰"),
+    "doctor": Role(id="doctor", name="의사"),
+    "citizen": Role(id="citizen", name="시민"),
+}
+
+
+MIN_PLAYERS = 6
+
+
+@dataclass(frozen=True)
+class GameRules:
+    mafia_count: int
+    police_count: int
+    doctor_count: int
+    citizen_count: int
+    mafia_kills_per_night: int
+    police_team_investigations_per_night: int
+    heals_per_doctor_per_night: int = 1
+
+
+def calculate_game_rules(player_count: int) -> GameRules:
+    if player_count < MIN_PLAYERS:
+        raise ValueError(f"게임 시작에는 최소 {MIN_PLAYERS}명이 필요합니다.")
+    mafia = 1 if player_count < 12 else 2 + (player_count - 12) // 8
+    police = 4 if mafia >= 8 else 3 if mafia >= 5 else 2 if mafia >= 3 else 1
+    doctors = 3 if mafia >= 5 else 2 if mafia >= 3 else 1
+    kills = 3 if mafia >= 5 else 2 if mafia >= 3 else 1
+    investigations = 3 if mafia >= 8 else 2 if mafia >= 5 else 1
+    return GameRules(
+        mafia_count=mafia,
+        police_count=police,
+        doctor_count=doctors,
+        citizen_count=player_count - mafia - police - doctors,
+        mafia_kills_per_night=kills,
+        police_team_investigations_per_night=investigations,
+    )
+
+
+
+@dataclass(frozen=True)
+class NightResult:
+    killed: frozenset[int]
+    saved: frozenset[int]
+    treated_without_attack: frozenset[int]
+
+
+@dataclass
+class NightActions:
+    rules: GameRules
+    assignments: dict[int, str]
+    alive: set[int]
+    mafia_targets: set[int]
+    doctor_targets: dict[int, int]
+
+    def set_mafia_targets(self, actor_id: int, targets: list[int]):
+        if actor_id not in self.alive or self.assignments.get(actor_id) != "mafia":
+            raise ValueError("살아 있는 마피아만 살인 대상을 지정할 수 있습니다.")
+        if len(targets) != len(set(targets)):
+            raise ValueError("서로 다른 대상을 선택해 주세요.")
+        if not 1 <= len(targets) <= self.rules.mafia_kills_per_night:
+            raise ValueError("살인 대상 인원수를 확인해 주세요.")
+        if not set(targets) <= self.alive:
+            raise ValueError("살아 있는 참가자만 선택할 수 있습니다.")
+        self.mafia_targets = set(targets)
+
+    def set_doctor_target(self, doctor_id: int, target_id: int):
+        if doctor_id not in self.alive or self.assignments.get(doctor_id) != "doctor":
+            raise ValueError("살아 있는 의사만 치료 대상을 지정할 수 있습니다.")
+        if target_id not in self.alive:
+            raise ValueError("살아 있는 참가자만 치료할 수 있습니다.")
+        self.doctor_targets[doctor_id] = target_id
+
+    def resolve(self) -> NightResult:
+        attacked = self.mafia_targets & self.alive
+        treated = {
+            target for doctor, target in self.doctor_targets.items()
+            if doctor in self.alive and self.assignments.get(doctor) == "doctor"
+            and target in self.alive
+        }
+        return NightResult(
+            killed=frozenset(attacked - treated),
+            saved=frozenset(attacked & treated),
+            treated_without_attack=frozenset(treated - attacked),
+        )
+
+import asyncio
+import random
+import time
+import math
+import logging
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+
+import discord
+from discord import app_commands
+
+
+BASE_DIR = Path(__file__).resolve().parent
+ASSET_DIR = BASE_DIR / "assets" / "mafia"
+DB_PATH = BASE_DIR / "mafia_settings.sqlite3"
+
+
+def save_main_channel(guild_id: int, channel_id: int) -> None:
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS server_settings "
+            "(guild_id INTEGER PRIMARY KEY, main_channel_id INTEGER NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO server_settings VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET main_channel_id=excluded.main_channel_id",
+            (guild_id, channel_id),
+        )
+
+
+def get_main_channel_id(guild_id: int) -> int | None:
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS server_settings "
+            "(guild_id INTEGER PRIMARY KEY, main_channel_id INTEGER NOT NULL)"
+        )
+        row = connection.execute(
+            "SELECT main_channel_id FROM server_settings WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+bot = None
+mafia_commands = app_commands.Group(name="마피아", description="마피아 게임 명령어")
+
+
+ROOM_CATEGORY_NAME = "⌒⌒ ⌒⌒ ｢ 마피아 ｣ ⌒⌒ ⌒⌒"
+room_setup_locks: dict[int, asyncio.Lock] = {}
+
+
+def load_room_ids(guild_id):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS role_rooms "
+            "(guild_id INTEGER NOT NULL, kind TEXT NOT NULL, channel_id INTEGER NOT NULL, "
+            "PRIMARY KEY (guild_id, kind))"
+        )
+        return dict(connection.execute(
+            "SELECT kind, channel_id FROM role_rooms WHERE guild_id=?", (guild_id,)
+        ).fetchall())
+
+
+def save_room_id(guild_id, kind, channel_id):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "INSERT INTO role_rooms VALUES (?, ?, ?) ON CONFLICT(guild_id, kind) "
+            "DO UPDATE SET channel_id=excluded.channel_id",
+            (guild_id, kind, channel_id),
+        )
+
+
+WAITING_IMAGE_PATH = (ASSET_DIR / "mafia-waiting-banner-clean.png")
+
+ROLE_IMAGE_PATHS = {
+    "police": (ASSET_DIR / "police-role-banner-graffiti.png"),
+    "doctor": (ASSET_DIR / "doctor-role-banner-v2.png"),
+    "mafia": (ASSET_DIR / "mafia-role-banner.png"),
+}
+
+
+def role_room_embed(kind, rules=None):
+    names = {"mafia": "마피아", "police": "경찰", "doctor": "의사"}
+    colors = {"mafia": 0xE53935, "police": 0x2979FF, "doctor": 0xA5D6A7}
+    embed = discord.Embed(title=f"당신들은 {names[kind]}입니다.", color=colors[kind])
+    return embed
+
+
+async def update_role_room_embed(room, kind, rules=None):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS role_room_messages "
+            "(channel_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL)"
+        )
+        row = connection.execute(
+            "SELECT message_id FROM role_room_messages WHERE channel_id=?", (room.id,)
+        ).fetchone()
+    embed = role_room_embed(kind, rules)
+    image_url = os.environ.get(f"MAFIA_{kind.upper()}_IMAGE_URL", "").strip()
+    image_path = ROLE_IMAGE_PATHS.get(kind)
+    attachments = []
+    if image_url:
+        embed.set_image(url=image_url)
+    elif image_path is not None and image_path.is_file():
+        filename = f"{kind}-role.png"
+        embed.set_image(url=f"attachment://{filename}")
+        attachments.append(discord.File(image_path, filename=filename))
+    message = None
+    if row:
+        try:
+            message = await room.fetch_message(row[0])
+        except discord.NotFound:
+            pass
+    if message is None:
+        message = await room.send(embed=embed, files=attachments, view=RoleActionView(kind))
+    else:
+        await message.edit(embed=embed, attachments=attachments, view=RoleActionView(kind))
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "INSERT INTO role_room_messages VALUES (?, ?) ON CONFLICT(channel_id) "
+            "DO UPDATE SET message_id=excluded.message_id", (room.id, message.id)
+        )
+    return message
+
+
+async def apply_job_room_access(guild: discord.Guild, assignments: dict[int, str]):
+    if any(kind not in ROLES for kind in assignments.values()):
+        raise ValueError("알 수 없는 직업입니다.")
+    members = {}
+    for user_id in assignments:
+        member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+        if member.bot:
+            raise ValueError("봇은 참가할 수 없습니다.")
+        members[user_id] = member
+    category, rooms = await ensure_role_rooms(guild)
+    try:
+        for user_id, kind in assignments.items():
+            if kind in rooms:
+                await rooms[kind].set_permissions(
+                    members[user_id], view_channel=True, send_messages=True,
+                    read_message_history=True, reason="마피아 직업 배정",
+                )
+    except discord.HTTPException:
+        for room in rooms.values():
+            await room.edit(overwrites={
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True,
+                    embed_links=True, attach_files=True,
+                ),
+            })
+        raise
+    return rooms
+
+async def ensure_role_rooms(guild: discord.Guild):
+    lock = room_setup_locks.setdefault(guild.id, asyncio.Lock())
+    async with lock:
+        saved = load_room_ids(guild.id)
+        channels = {channel.id: channel for channel in await guild.fetch_channels()}
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                embed_links=True, attach_files=True,
+            ),
+        }
+        category = channels.get(saved.get("category"))
+        if not isinstance(category, discord.CategoryChannel):
+            category = await guild.create_category(
+                ROOM_CATEGORY_NAME, overwrites=overwrites, reason="마피아 게임 세팅"
+            )
+            save_room_id(guild.id, "category", category.id)
+        else:
+            await category.edit(name=ROOM_CATEGORY_NAME, overwrites=overwrites)
+        rooms = {}
+        for kind, name in (("mafia", "마피아방"), ("police", "경찰방"), ("doctor", "의사방"), ("ghost", "귀신방")):
+            room = channels.get(saved.get(kind))
+            if not isinstance(room, discord.TextChannel):
+                room = await guild.create_text_channel(
+                    name, category=category, overwrites=overwrites, reason="마피아 직업방 세팅"
+                )
+                save_room_id(guild.id, kind, room.id)
+            else:
+                await room.edit(name=name, category=category, overwrites=overwrites)
+            if kind == "ghost":
+                await post_ghost_intro(room)
+            else:
+                await update_role_room_embed(room, kind)
+            rooms[kind] = room
+        return category, rooms
+
+async def ensure_main_text_room(guild, category, voice):
+    saved = load_room_ids(guild.id)
+    channels = {channel.id: channel for channel in await guild.fetch_channels()}
+    room = channels.get(saved.get("main"))
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                             embed_links=True, attach_files=True),
+    }
+    if not isinstance(room, discord.TextChannel):
+        room = await guild.create_text_channel("마피아-채팅방", category=category, overwrites=overwrites, reason="마피아 메인 채팅방 생성")
+        save_room_id(guild.id, "main", room.id)
+    else:
+        await room.edit(category=category, sync_permissions=False)
+    await room.move(beginning=True, category=category, sync_permissions=False, reason="메인 채팅방을 카테고리 맨 위로 배치")
+    save_room_id(guild.id, "voice", voice.id)
+    save_main_channel(guild.id, room.id)
+    return room
+
+
+@mafia_commands.command(name="세팅", description="통화방을 지정하고 메인 채팅방과 직업방을 만듭니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(방="마피아 게임에서 사용할 음성 채널")
+async def setup_main_channel(interaction: discord.Interaction, 방: discord.VoiceChannel):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        await configure_main_channel(interaction, 방)
+
+
+async def configure_main_channel(interaction: discord.Interaction, 방: discord.VoiceChannel):
+    if not interaction.permissions.manage_guild:
+        await interaction.followup.send("서버 관리 권한이 필요합니다.", ephemeral=True)
+        return
+    if interaction.guild is None or 방.guild.id != interaction.guild.id:
+        await interaction.followup.send("이 서버의 채널을 지정해 주세요.", ephemeral=True)
+        return
+    current = load_lobby(interaction.guild.id)
+    if current and current[2]:
+        await interaction.followup.send("참가자 모집 중에는 메인방을 변경할 수 없습니다.", ephemeral=True)
+        return
+    state = load_night(interaction.guild.id)
+    if state and state["phase"] not in ("ended", "idle", "stopped"):
+        await interaction.followup.send("게임 진행 중에는 세팅을 변경할 수 없습니다.", ephemeral=True)
+        return
+    member = interaction.guild.me
+    if member is None:
+        await interaction.followup.send("봇의 서버 정보를 확인할 수 없습니다.", ephemeral=True)
+        return
+    if not (member.guild_permissions.manage_channels and member.guild_permissions.manage_roles and member.guild_permissions.manage_messages):
+        await interaction.followup.send(
+            "게임방 생성·권한 설정·종료 후 정리를 위해 봇의 채널 관리·역할 관리·메시지 관리 권한이 필요합니다.", ephemeral=True
+        )
+        return
+    permissions = 방.permissions_for(member)
+    if not permissions.view_channel or not permissions.mute_members:
+        await interaction.followup.send(
+            "지정한 음성 채널에서 봇의 채널 보기·멤버 음소거 권한이 필요합니다.",
+            ephemeral=True,
+        )
+        return
+    try:
+        category, rooms = await ensure_role_rooms(interaction.guild)
+        main = await ensure_main_text_room(interaction.guild, category, 방)
+        await set_game_access(interaction.guild, {"phase": "idle"})
+        save_night(interaction.guild.id, {"phase": "idle"})
+        game_stop_requested(interaction.guild.id, False)
+    except sqlite3.Error:
+        await interaction.followup.send("설정을 저장하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+        return
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "카테고리 또는 직업방을 준비하지 못했습니다. 봇 권한을 확인하고 /마피아 세팅을 다시 해 주세요. 이미 만든 방은 재사용합니다.",
+            ephemeral=True,
+        )
+        return
+    embed = discord.Embed(
+        title="마피아 42",
+        description="게임 시작 대기 중",
+        color=0x4A0E16,
+    )
+    waiting_image_url = os.environ.get("MAFIA_WAITING_IMAGE_URL", "").strip()
+    waiting_files = []
+    if waiting_image_url:
+        embed.set_image(url=waiting_image_url)
+    elif WAITING_IMAGE_PATH.is_file():
+        embed.set_image(url="attachment://waiting-banner.png")
+        waiting_files.append(discord.File(WAITING_IMAGE_PATH, filename="waiting-banner.png"))
+    try:
+        message = await main.send(embed=embed, files=waiting_files, view=StartGameView())
+        save_lobby(interaction.guild.id, main.id, message.id, False, [])
+    except discord.HTTPException:
+        await interaction.followup.send(
+            f"메인방은 {main.mention}(으)로 저장했지만 공지를 보내지 못했습니다.", ephemeral=True
+        )
+        return
+    await interaction.followup.send(
+        f"통화방: {방.mention}\n메인 채팅방: {main.mention}\n카테고리: {category.name}\n메인 채팅방을 맨 위에 배치했습니다. 마피아방·경찰방·의사방 준비 완료",
+        ephemeral=True,
+    )
+
+
+
+lobby_locks: dict[int, asyncio.Lock] = {}
+
+
+def initialize_lobbies():
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS lobbies (guild_id INTEGER PRIMARY KEY, "
+            "channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+            "recruiting INTEGER NOT NULL, participants TEXT NOT NULL)"
+        )
+
+
+def load_lobby(guild_id):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        row = connection.execute(
+            "SELECT channel_id, message_id, recruiting, participants FROM lobbies WHERE guild_id=?",
+            (guild_id,),
+        ).fetchone()
+    return (row[0], row[1], bool(row[2]), json.loads(row[3])) if row else None
+
+
+def save_lobby(guild_id, channel_id, message_id, recruiting, participants):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute(
+            "INSERT INTO lobbies VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id) DO UPDATE SET "
+            "channel_id=excluded.channel_id, message_id=excluded.message_id, "
+            "recruiting=excluded.recruiting, participants=excluded.participants",
+            (guild_id, channel_id, message_id, int(recruiting), json.dumps(participants)),
+        )
+
+
+def recruitment_embed(message, participants):
+    embed = message.embeds[0].copy() if message.embeds else discord.Embed(
+        title="마피아 42", color=0x4A0E16
+    )
+    embed.description = f"게임참가 버튼을 눌러 참가해 주세요.\n최소 참가 인원: {MIN_PLAYERS}명"
+    embed.clear_fields()
+    mentions = "\n".join(f"<@{user_id}>" for user_id in participants)
+    if len(mentions) > 1000:
+        mentions = "\n".join(mentions[:950].splitlines()[:-1]) + "\n외 참가자"
+    embed.add_field(name=f"참가자 ({len(participants)}명)", value=mentions or "아직 참가자가 없습니다.", inline=False)
+    if len(participants) < MIN_PLAYERS:
+        embed.set_footer(text=f"시작까지 {MIN_PLAYERS - len(participants)}명이 더 필요합니다.")
+    else:
+        rules = calculate_game_rules(len(participants))
+        embed.set_footer(text=(
+            f"시작 가능 · 마피아 {rules.mafia_count}명 · 경찰 {rules.police_count}명 · "
+            f"의사 {rules.doctor_count}명 · 시민 {rules.citizen_count}명"
+        ))
+    return embed
+
+
+class RecruitmentView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="게임참가", style=discord.ButtonStyle.success, custom_id="mafia:join")
+    async def join_game(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild_id is None or interaction.user.bot or interaction.message is None:
+            await interaction.response.send_message("서버에서 참가해 주세요.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        lock = lobby_locks.setdefault(interaction.guild_id, asyncio.Lock())
+        async with lock:
+            try:
+                lobby = load_lobby(interaction.guild_id)
+                if not lobby or not lobby[2] or lobby[1] != interaction.message.id:
+                    await interaction.followup.send("현재 모집 중인 게임이 아닙니다.", ephemeral=True)
+                    return
+                state = load_night(interaction.guild_id)
+                if not state or state["phase"] != "recruiting" or state["deadline"] - time.time() <= 0:
+                    await interaction.followup.send("모집 시간이 끝났습니다.", ephemeral=True)
+                    return
+                if opted_out(interaction.guild_id, interaction.user.id):
+                    await interaction.followup.send("영구 불참 상태입니다. /마피아 중참으로 해제한 뒤 참가해 주세요.", ephemeral=True)
+                    return
+                participants = lobby[3]
+                if interaction.user.id in participants:
+                    await interaction.followup.send("이미 참가했습니다.", ephemeral=True)
+                    return
+                participants.append(interaction.user.id)
+                message = await interaction.channel.fetch_message(lobby[1])
+                embed = recruitment_embed(message, participants)
+                embed.description += f"\n모집 마감: <t:{int(state['deadline'])}:R>"
+                await message.edit(embed=embed, view=self)
+                save_lobby(interaction.guild_id, lobby[0], lobby[1], True, participants)
+            except (sqlite3.Error, discord.HTTPException):
+                await interaction.followup.send("참가 상태를 반영하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+                return
+        await interaction.followup.send("게임 참가가 등록되었습니다.", ephemeral=True)
+
+
+
+import sqlite3
+from contextlib import closing
+from uuid import uuid4
+
+ACTION_LABELS = {"mafia": "살인명부", "doctor": "회복시도", "police": "조사시작"}
+
+
+def load_night(guild_id):
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS night_state (guild_id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        connection.commit()
+        row = connection.execute("SELECT data FROM night_state WHERE guild_id=?", (guild_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_night(guild_id, state):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS night_state (guild_id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        connection.execute("INSERT INTO night_state VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET data=excluded.data", (guild_id, json.dumps(state)))
+
+
+def begin_night(guild_id, assignments, alive, names=None):
+    previous = load_night(guild_id)
+    if previous and previous["phase"] == "night":
+        raise ValueError("이미 밤이 진행 중입니다.")
+    if previous and previous["phase"] in ("defense", "defense_preparing"):
+        raise ValueError("먼저 최후의 반론을 종료해 주세요.")
+    calculate_game_rules(len(assignments))
+    state = {"id": uuid4().hex, "phase": "night", "assignments": {str(k): v for k, v in assignments.items()},
+             "alive": list(alive), "names": {str(k): v for k, v in (names or {}).items()},
+             "mafia": [], "police": [], "doctors": {}}
+    save_night(guild_id, state)
+    return state
+
+
+def validate_action(state, user_id, kind, night_id=None):
+    if not state or state["phase"] != "night" or (night_id and state["id"] != night_id):
+        raise ValueError("현재 밤의 선택 창이 아닙니다. 밤이 끝나면 변경할 수 없습니다.")
+    if state.get("deadline", float("inf")) - time.time() <= 0:
+        raise ValueError("밤 행동 시간이 끝났습니다.")
+    if user_id not in state["alive"] or state["assignments"].get(str(user_id)) != kind:
+        raise ValueError("살아 있는 해당 직업 참가자만 사용할 수 있습니다.")
+
+
+def action_limit(state, kind):
+    rules = calculate_game_rules(len(state["assignments"]))
+    return {"mafia": rules.mafia_kills_per_night, "police": rules.police_team_investigations_per_night, "doctor": 1}[kind]
+
+
+def selected_targets(state, kind, user_id):
+    if kind == "doctor":
+        target = state["doctors"].get(str(user_id))
+        return [] if target is None else [target]
+    return list(state[kind])
+
+
+
+
+class ActionModal(discord.ui.Modal):
+    def __init__(self, state, kind, user_id, page=0):
+        super().__init__(title=ACTION_LABELS[kind], timeout=300)
+        self.night_id, self.kind, self.owner_id = state["id"], kind, user_id
+        if kind == "police" and state.get("police_submitted"):
+            raise ValueError("오늘 밤 조사는 이미 확정되었습니다.")
+        if kind == "police" and len(state["alive"]) > 125:
+            raise ValueError("경찰 조사 팝업은 현재 생존자 125명까지 지원합니다.")
+        self.page_ids = sorted(state["alive"]) if kind == "police" else sorted(state["alive"])[page * 25:(page + 1) * 25]
+        selected = selected_targets(state, kind, user_id)
+        limit = action_limit(state, kind)
+        self.selection = discord.ui.Select(
+            placeholder="대상을 선택해 주세요", min_values=0, max_values=min(limit, len(self.page_ids)), required=False,
+            options=[discord.SelectOption(label=state["names"].get(str(uid), str(uid))[:100], value=str(uid),
+                                          description=f"참가자 ID: {uid}", default=uid in selected) for uid in self.page_ids[:25]])
+        self.add_item(discord.ui.Label(text=f"대상 선택 · {'본인' if kind == 'doctor' else '팀 전체'} 최대 {limit}명",
+                                      description=("제출 즉시 조사되며 오늘 밤 다시 제출할 수 없습니다." if kind == "police" else "밤 마감 전 다시 제출하면 선택을 변경할 수 있습니다."), component=self.selection))
+
+        self.selections = [self.selection]
+        if kind == "police":
+            for offset in range(25, len(self.page_ids), 25):
+                group = self.page_ids[offset:offset + 25]
+                menu = discord.ui.Select(min_values=0, max_values=min(limit, len(group)), required=False,
+                    options=[discord.SelectOption(label=state["names"].get(str(uid), str(uid))[:100], value=str(uid)) for uid in group])
+                self.selections.append(menu)
+                self.add_item(discord.ui.Label(text=f"참가자 {offset + 1}~{offset + len(group)} · 전체 합계 최대 {limit}명", component=menu))
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if interaction.user.id != self.owner_id:
+                raise ValueError("본인의 선택 창만 사용할 수 있습니다.")
+            async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+                state = load_night(interaction.guild_id)
+                validate_action(state, self.owner_id, self.kind, self.night_id)
+                chosen = {int(value) for menu in self.selections for value in menu.values}
+                if not chosen <= set(self.page_ids) & set(state["alive"]):
+                    raise ValueError("현재 살아 있는 참가자를 선택해 주세요.")
+                if len(chosen) > action_limit(state, self.kind):
+                    raise ValueError("선택 가능한 인원을 초과했습니다.")
+                if self.kind == "police":
+                    if state.get("police_submitted"):
+                        raise ValueError("오늘 밤 조사는 이미 확정되었습니다.")
+                    if not chosen:
+                        raise ValueError("조사 대상을 선택해 주세요.")
+                    if interaction.channel_id != load_room_ids(interaction.guild_id).get("police"):
+                        raise ValueError("경찰방에서만 조사할 수 있습니다.")
+                    state["police"] = sorted(chosen)
+                    state["police_submitted"] = True
+                    targets = chosen
+                    state["latest_investigation"] = {"night_id": state["id"], "entries": [
+                        {"user_id": uid, "name": state["names"].get(str(uid), str(uid)),
+                         "is_mafia": state["assignments"].get(str(uid)) == "mafia"} for uid in sorted(chosen)]}
+                elif self.kind == "doctor":
+                    if len(chosen) > 1:
+                        raise ValueError("의사는 한 명만 선택할 수 있습니다.")
+                    if chosen:
+                        state["doctors"][str(self.owner_id)] = next(iter(chosen))
+                    else:
+                        state["doctors"].pop(str(self.owner_id), None)
+                    targets = chosen
+                else:
+                    targets = (set(state[self.kind]) - set(self.page_ids)) | chosen
+                    if len(targets) > action_limit(state, self.kind):
+                        raise ValueError("다른 페이지의 선택을 포함해 팀의 행동 가능 인원을 초과했습니다.")
+                    state[self.kind] = sorted(targets)
+                save_night(interaction.guild_id, state)
+            if self.kind == "police":
+                entries = [{"user_id": uid, "name": state["names"].get(str(uid), str(uid)),
+                            "is_mafia": state["assignments"].get(str(uid)) == "mafia"} for uid in sorted(targets)]
+                try:
+                    await send_investigation_report(interaction.channel, entries)
+                except (discord.HTTPException, OSError, sqlite3.Error):
+                    await interaction.followup.send("조사는 확정되었습니다. 관리자에게 /조사결과띄우기로 결과를 다시 보내 달라고 요청해 주세요.", ephemeral=True)
+                    return
+                await interaction.followup.send("경찰방에 조사 결과를 공개했습니다. 오늘 밤 조사는 확정되었습니다.", ephemeral=True)
+                return
+            text = ", ".join(f"<@{uid}>" for uid in sorted(targets)) or "선택 없음"
+            await interaction.followup.send(f"현재 선택: {text}\n밤 종료 전 변경할 수 있습니다.", ephemeral=True,
+                                                    allowed_mentions=discord.AllowedMentions.none())
+        except (ValueError, sqlite3.Error) as error:
+            await interaction.followup.send(str(error) if isinstance(error, ValueError) else "선택을 저장하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+
+
+class ActionPages(discord.ui.View):
+    def __init__(self, kind, owner_id):
+        super().__init__(timeout=300)
+        self.kind, self.owner_id, self.page = kind, owner_id, 0
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.owner_id:
+            return True
+        await interaction.response.send_message("본인만 사용할 수 있습니다.", ephemeral=True)
+        return False
+
+    async def move(self, interaction, direction):
+        state = load_night(interaction.guild_id)
+        try:
+            validate_action(state, self.owner_id, self.kind)
+            count = max(1, (len(state["alive"]) + 24) // 25)
+            self.page = (self.page + direction) % count
+            await interaction.response.edit_message(content=f"참가자 목록 {self.page + 1}/{count} 페이지 · 선택 창 열기를 눌러 주세요.", view=self)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+
+    @discord.ui.button(label="이전")
+    async def previous(self, interaction, button):
+        await self.move(interaction, -1)
+
+    @discord.ui.button(label="선택 창 열기", style=discord.ButtonStyle.primary)
+    async def open_page(self, interaction, button):
+        await open_action_modal(interaction, self.kind, self.page)
+
+    @discord.ui.button(label="다음")
+    async def next_page(self, interaction, button):
+        await self.move(interaction, 1)
+
+
+async def open_action_modal(interaction, kind, page=None):
+    try:
+        state = load_night(interaction.guild_id)
+        validate_action(state, interaction.user.id, kind)
+        if interaction.channel_id != load_room_ids(interaction.guild_id).get(kind):
+            raise ValueError("해당 직업방에서 사용해 주세요.")
+        if kind != "police" and len(state["alive"]) > 25 and page is None:
+            await interaction.response.send_message("참가자가 많습니다. 페이지를 골라 선택 창을 열어 주세요.",
+                                                    view=ActionPages(kind, interaction.user.id), ephemeral=True)
+            return
+        page = min(page or 0, (len(state["alive"]) - 1) // 25)
+        await interaction.response.send_modal(ActionModal(state, kind, interaction.user.id, page))
+    except (ValueError, sqlite3.Error) as error:
+        await interaction.response.send_message(str(error) if isinstance(error, ValueError) else "게임 정보를 불러오지 못했습니다.", ephemeral=True)
+
+
+class RoleActionView(discord.ui.View):
+    def __init__(self, kind):
+        super().__init__(timeout=None)
+        styles = {"mafia": discord.ButtonStyle.danger, "doctor": discord.ButtonStyle.success, "police": discord.ButtonStyle.primary}
+        button = discord.ui.Button(label=ACTION_LABELS[kind], style=styles[kind], custom_id=f"mafia:action:{kind}")
+        async def callback(interaction):
+            await open_action_modal(interaction, kind)
+        button.callback = callback
+        self.add_item(button)
+
+
+
+
+def investigation_embed(entries, page):
+    entry = entries[page]
+    verdict = "마피아였습니다" if entry["is_mafia"] else "마피아가 아니었습니다"
+    embed = discord.Embed(title="이 사람은.....", description=f"<@{entry['user_id']}>\n\n**{verdict}**", color=0x2979FF)
+    embed.set_footer(text=f"{entry['name']} · {page + 1}/{len(entries)}")
+    filename = investigation_filename(entry)
+    embed.set_image(url=f"attachment://{filename}")
+    return embed
+
+
+def investigation_filename(entry):
+    return "investigation-mafia-scene.png" if entry["is_mafia"] else "investigation-alley-officer-aiming.png"
+
+
+def investigation_files(entry):
+    return [discord.File(WAITING_IMAGE_PATH.parent / investigation_filename(entry))]
+
+
+def report_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.execute("CREATE TABLE IF NOT EXISTS investigation_reports (message_id INTEGER PRIMARY KEY, guild_id INTEGER, channel_id INTEGER, entries TEXT, page INTEGER)")
+    connection.commit()
+    return connection
+
+
+async def send_investigation_report(channel, entries):
+    if not entries:
+        raise ValueError("조사 결과가 없습니다.")
+    message = await channel.send(embed=investigation_embed(entries, 0), files=investigation_files(entries[0]),
+        view=InvestigationResultView() if len(entries) > 1 else None,
+        allowed_mentions=discord.AllowedMentions.none())
+    with closing(report_connection()) as connection, connection:
+        connection.execute("INSERT INTO investigation_reports VALUES (?, ?, ?, ?, ?)",
+            (message.id, channel.guild.id, channel.id, json.dumps(entries), 0))
+    return message
+
+
+class InvestigationResultView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def turn_page(self, interaction, direction):
+        if interaction.guild_id is None or interaction.message is None:
+            await interaction.response.send_message("경찰방에서 사용해 주세요.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            with closing(report_connection()) as connection:
+                row = connection.execute("SELECT guild_id, channel_id, entries, page FROM investigation_reports WHERE message_id=?", (interaction.message.id,)).fetchone()
+            if not row or row[0] != interaction.guild_id or row[1] != interaction.channel_id:
+                await interaction.followup.send("조사 결과를 찾을 수 없습니다.", ephemeral=True)
+                return
+            if interaction.channel_id != load_room_ids(interaction.guild_id).get("police"):
+                await interaction.followup.send("경찰방에서만 볼 수 있습니다.", ephemeral=True)
+                return
+            entries = json.loads(row[2])
+            page = (row[3] + direction) % len(entries)
+            await interaction.edit_original_response(embed=investigation_embed(entries, page), attachments=investigation_files(entries[page]), view=self)
+            with closing(report_connection()) as connection, connection:
+                connection.execute("UPDATE investigation_reports SET page=? WHERE message_id=?", (page, interaction.message.id))
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary, custom_id="mafia:result:previous")
+    async def previous(self, interaction, button):
+        await self.turn_page(interaction, -1)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, custom_id="mafia:result:next")
+    async def next(self, interaction, button):
+        await self.turn_page(interaction, 1)
+
+
+SURVIVAL_IMAGES = ("survival-hospital-awakening.png", "survival-hospital-parody-v2.png")
+
+EVENT_CARDS = {
+    "밤": ("밤이 되었습니다", "event-night.png", 0x283456),
+    "투표 사망": ("{target}이 투표로 사망했습니다", None, 0x751C25),
+    "생존": ("{target}이 살아남았습니다", None, 0xA5D6A7),
+    "사망": ("{target}이 오늘 밤 사망했습니다", "event-death.png", 0x751C25),
+    "투표": ("투표를 지정해주세요", "event-vote-hands.png", 0xAF803E),
+    "최후의 반론": ("최후의 반론", "event-final-defense-standing.png", 0x827380),
+    "투표 종료": ("투표가 종료되었습니다", "event-night.png", 0x283456),
+    "아침": ("아침이 밝았습니다", "event-morning.png", 0xE3B758),
+}
+
+
+def event_card(kind, target):
+    title, filename, color = EVENT_CARDS[kind]
+    embed = discord.Embed(color=color)
+    if kind == "생존":
+        filename = SURVIVAL_IMAGES[1] if randrange(100) < 3 else SURVIVAL_IMAGES[0]
+    if kind in ("사망", "생존", "투표 사망"):
+        embed.description = "# " + title.replace("{target}", target)
+    else:
+        embed.title = title
+    files = []
+    if filename:
+        files.append(discord.File(WAITING_IMAGE_PATH.parent / filename, filename=filename))
+        embed.set_image(url=f"attachment://{filename}")
+    return embed, files
+
+
+class BallotPreview(discord.ui.Modal, title="투표"):
+    def __init__(self):
+        super().__init__()
+        self.pick = discord.ui.Select(options=[discord.SelectOption(label=f"예시 참가자 {i}", value=str(i)) for i in range(1, 4)])
+        self.add_item(discord.ui.Label(text="투표할 참가자", component=self.pick))
+
+    async def on_submit(self, interaction):
+        await interaction.response.send_message(f"미리보기 · 예시 참가자 {self.pick.values[0]} 선택", ephemeral=True)
+
+
+class BallotPreviewButton(discord.ui.View):
+    @discord.ui.button(label="투표", style=discord.ButtonStyle.secondary)
+    async def vote(self, interaction, button):
+        await interaction.response.send_modal(BallotPreview())
+
+
+@mafia_commands.command(name="공지미리보기", description="게임 공지 임베드를 미리 봅니다.")
+@app_commands.guild_only()
+@app_commands.choices(종류=[app_commands.Choice(name=k, value=k) for k in EVENT_CARDS])
+async def preview_event(interaction: discord.Interaction, 종류: str):
+    embed, files = event_card(종류, interaction.user.mention)
+    await interaction.response.send_message(embed=embed, files=files, ephemeral=True,
+        view=BallotPreviewButton() if 종류 == "투표" else discord.utils.MISSING,
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+CHAT_FLAGS = ("send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads")
+
+
+def vote_leaders(state):
+    counts = {}
+    for voter, target in state.get("votes", {}).items():
+        if int(voter) in state["alive"] and target in state["alive"]:
+            counts[target] = counts.get(target, 0) + 1
+    maximum = max(counts.values(), default=0)
+    return sorted(uid for uid, count in counts.items() if count == maximum)
+
+
+async def main_room(guild_id):
+    channel_id = get_main_channel_id(guild_id)
+    if channel_id is None:
+        raise ValueError("먼저 메인방을 설정해 주세요.")
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    if not isinstance(channel, discord.TextChannel):
+        raise ValueError("메인방을 찾지 못했습니다.")
+    return channel
+
+
+async def send_event(channel, kind, target="", **kwargs):
+    embed, files = event_card(kind, target)
+    if kind == "최후의 반론":
+        embed.description = f"{target}님의 최후의 반론입니다.\n이 시간에는 해당 참가자만 발언할 수 있습니다."
+    try:
+        return await channel.send(embed=embed, files=files, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+    finally:
+        for file in files:
+            file.close()
+
+
+
+
+
+
+def validate_vote(state, voter, vote_id=None):
+    if not state or state["phase"] != "voting" or (vote_id and vote_id != state["vote_id"]):
+        raise ValueError("현재 진행 중인 투표가 아닙니다.")
+    if state.get("deadline", float("inf")) - time.time() <= 0:
+        raise ValueError("투표 시간이 끝났습니다.")
+    if voter not in state["alive"]:
+        raise ValueError("생존 참가자만 투표할 수 있습니다.")
+
+
+class LiveVoteModal(discord.ui.Modal, title="투표"):
+    def __init__(self, state, owner):
+        super().__init__()
+        self.owner, self.vote_id = owner, state["vote_id"]
+        self.pick = discord.ui.UserSelect(min_values=1, max_values=1)
+        self.add_item(discord.ui.Label(text="생존 참가자 한 명을 선택하세요", component=self.pick))
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+                state = load_night(interaction.guild_id)
+                validate_vote(state, interaction.user.id, self.vote_id)
+                if interaction.user.id != self.owner:
+                    raise ValueError("본인의 투표창만 사용할 수 있습니다.")
+                target = self.pick.values[0].id
+                if target not in state["alive"]:
+                    raise ValueError("생존 참가자를 선택해 주세요.")
+                state["votes"][str(self.owner)] = target
+                save_night(interaction.guild_id, state)
+            await interaction.followup.send(f"<@{target}>에게 투표했습니다. 종료 전에는 변경할 수 있습니다.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+
+
+class LiveVoteView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="투표", style=discord.ButtonStyle.secondary, custom_id="mafia:live_vote")
+    async def vote(self, interaction, button):
+        try:
+            state = load_night(interaction.guild_id)
+            validate_vote(state, interaction.user.id)
+            if interaction.channel_id != get_main_channel_id(interaction.guild_id) or interaction.message.id != state["vote_message_id"]:
+                raise ValueError("현재 메인방의 투표 버튼을 사용해 주세요.")
+            await interaction.response.send_modal(LiveVoteModal(state, interaction.user.id))
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+
+
+async def restore_defense(channel, state):
+    overwrites = channel.overwrites
+    for item in state["defense_backup"]:
+        target = channel.guild.get_role(item["id"]) if item["role"] else channel.guild.get_member(item["id"])
+        if target is None and not item["role"]:
+            try:
+                target = await channel.guild.fetch_member(item["id"])
+            except discord.NotFound:
+                continue
+        if target is None:
+            continue
+        overwrite = overwrites.get(target, discord.PermissionOverwrite())
+        overwrite.update(**item["flags"])
+        if overwrite.is_empty() and not item["existed"]:
+            overwrites.pop(target, None)
+        else:
+            overwrites[target] = overwrite
+    await channel.edit(overwrites=overwrites, reason="최후의 반론 종료: 채팅 권한 복구")
+
+
+
+
+
+
+
+
+async def adjust_meeting(interaction, seconds):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            if not state or state["phase"] != "meeting":
+                raise ValueError("회의 중에만 시간을 조절할 수 있습니다.")
+            if interaction.channel_id != get_main_channel_id(interaction.guild_id) or interaction.user.id not in state["alive"]:
+                raise ValueError("생존 참가자가 메인방에서 사용해 주세요.")
+            now = time.time()
+            if state["meeting_deadline"] - now <= 0:
+                await start_vote_locked(interaction.guild_id, state)
+                message = "회의 시간이 끝나 투표를 시작했습니다."
+            else:
+                state["meeting_deadline"] += seconds
+                save_night(interaction.guild_id, state)
+                remaining = state["meeting_deadline"] - time.time()
+                if remaining <= 0:
+                    await start_vote_locked(interaction.guild_id, state)
+                    message = "회의 시간이 끝나 투표를 시작했습니다."
+                else:
+                    message = f"회의 시간을 {seconds:+d}초 조절했습니다. 남은 시간: {math.ceil(remaining)}초"
+                    await interaction.channel.send(message)
+        await interaction.followup.send(message, ephemeral=True)
+    except (ValueError, discord.HTTPException) as error:
+        await interaction.followup.send(str(error) if isinstance(error, ValueError) else "처리하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
+
+
+@mafia_commands.command(name="시간증가", description="남은 회의 시간을 30초 늘립니다.")
+@app_commands.guild_only()
+async def increase_time(interaction: discord.Interaction):
+    await adjust_meeting(interaction, 30)
+
+
+@mafia_commands.command(name="시간감축", description="남은 회의 시간을 30초 줄입니다.")
+@app_commands.guild_only()
+async def decrease_time(interaction: discord.Interaction):
+    await adjust_meeting(interaction, -30)
+
+
+async def host_phase_action(interaction, action):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await action(interaction.guild_id)
+        await interaction.followup.send("처리했습니다.", ephemeral=True)
+    except (ValueError, discord.HTTPException) as error:
+        await interaction.followup.send(str(error) if isinstance(error, ValueError) else "처리하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
+
+
+@mafia_commands.command(name="투표종료", description="투표를 집계하고 최후의 반론을 시작합니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def close_vote(interaction: discord.Interaction):
+    await host_phase_action(interaction, finish_vote)
+
+
+@mafia_commands.command(name="반론종료", description="최후의 반론을 끝내고 채팅 권한을 복구합니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def close_defense(interaction: discord.Interaction):
+    await host_phase_action(interaction, finish_defense)
+
+
+def execution_verdict(state):
+    votes = [choice for uid, choice in state.get("execution_votes", {}).items() if int(uid) in state["alive"]]
+    return votes.count("yes") > votes.count("no")
+
+
+async def start_execution_vote(channel, state):
+    embed, files = event_card("투표", "")
+    embed.title = "처형 찬반 투표"
+    embed.description = f"<@{state['speaker_id']}>님의 처형에 찬성하시나요?\n찬성이 반대보다 많으면 처형됩니다."
+    try:
+        message = await channel.send(embed=embed, files=files, view=ExecutionVoteView(), allowed_mentions=discord.AllowedMentions.none())
+    finally:
+        for file in files:
+            file.close()
+    state.update(phase="execution_vote", execution_votes={}, execution_message_id=message.id)
+    await set_game_access(channel.guild, state)
+    state["deadline"] = time.time() + EXECUTION_SECONDS
+    save_night(channel.guild.id, state)
+
+
+class ExecutionVoteView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def cast(self, interaction, choice):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+                state = load_night(interaction.guild_id)
+                if not state or state["phase"] != "execution_vote":
+                    raise ValueError("처형 찬반 투표 시간이 아닙니다.")
+                if state.get("deadline", float("inf")) - time.time() <= 0:
+                    raise ValueError("찬반 투표 시간이 끝났습니다.")
+                if interaction.channel_id != get_main_channel_id(interaction.guild_id) or interaction.message.id != state["execution_message_id"]:
+                    raise ValueError("현재 진행 중인 찬반 투표를 사용해 주세요.")
+                if interaction.user.id not in state["alive"]:
+                    raise ValueError("생존 참가자만 투표할 수 있습니다.")
+                state["execution_votes"][str(interaction.user.id)] = choice
+                save_night(interaction.guild_id, state)
+            label = "찬성" if choice == "yes" else "반대"
+            await interaction.followup.send(f"{label}으로 투표했습니다. 종료 전까지 변경할 수 있습니다.", ephemeral=True)
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+
+    @discord.ui.button(label="찬성", style=discord.ButtonStyle.danger, custom_id="mafia:execution:yes")
+    async def yes(self, interaction, button):
+        await self.cast(interaction, "yes")
+
+    @discord.ui.button(label="반대", style=discord.ButtonStyle.secondary, custom_id="mafia:execution:no")
+    async def no(self, interaction, button):
+        await self.cast(interaction, "no")
+
+
+
+
+@mafia_commands.command(name="처형투표종료", description="찬반 투표를 집계하고 밤으로 넘어갑니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def close_execution_vote(interaction: discord.Interaction):
+    await host_phase_action(interaction, finish_execution_vote)
+
+
+RECRUIT_SECONDS = 60
+NIGHT_SECONDS = 90
+MEETING_SECONDS = 180
+VOTE_SECONDS = 60
+DEFENSE_SECONDS = 30
+EXECUTION_SECONDS = 30
+RESULT_SECONDS = 10
+
+
+def winner_of(state):
+    mafia = sum(state["assignments"].get(str(uid)) == "mafia" for uid in state["alive"])
+    citizens = len(state["alive"]) - mafia
+    if mafia == 0:
+        return "시민"
+    if mafia >= citizens:
+        return "마피아"
+    return None
+
+
+def random_assignments(participants):
+    players = list(dict.fromkeys(participants))
+    rules = calculate_game_rules(len(players))
+    random.SystemRandom().shuffle(players)
+    roles = (["mafia"] * rules.mafia_count + ["police"] * rules.police_count
+             + ["doctor"] * rules.doctor_count + ["citizen"] * rules.citizen_count)
+    return {str(uid): role for uid, role in zip(players, roles)}
+
+
+async def game_channels(guild):
+    saved = load_room_ids(guild.id)
+    channels = {channel.id: channel for channel in await guild.fetch_channels()}
+    result = {}
+    for kind in ("main", "mafia", "police", "doctor", "ghost"):
+        channel = channels.get(saved.get(kind))
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError("게임방이 없어 진행할 수 없습니다. /마피아 세팅을 확인해 주세요.")
+        result[kind] = channel
+    return result
+
+
+async def set_game_access(guild, state):
+    rooms = await game_channels(guild)
+    members = {}
+    ghosts = {}
+    active = state["phase"] not in ("idle", "ended", "resetting", "finished", "recruiting")
+    if active:
+        for uid in state.get("alive", []):
+            try:
+                members[uid] = guild.get_member(uid) or await guild.fetch_member(uid)
+            except discord.NotFound:
+                continue
+        with closing(spectator_connection()) as connection:
+            excluded = {row[0] for row in connection.execute("SELECT user_id FROM spectator_preferences WHERE guild_id=? AND opted_out=1", (guild.id,))}
+        ghost_ids = {int(uid) for uid in state.get("ghosts", {})} | excluded
+        for uid in ghost_ids - set(members):
+            try:
+                ghosts[uid] = guild.get_member(uid) or await guild.fetch_member(uid)
+            except discord.NotFound:
+                continue
+    for kind, room in rooms.items():
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=kind == "main", send_messages=False,
+                send_messages_in_threads=False, create_public_threads=False, create_private_threads=False,
+                read_message_history=kind == "main"),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                embed_links=True, attach_files=True, manage_messages=True),
+        }
+        for uid, member in members.items():
+            if kind == "main":
+                can_talk = state["phase"] in ("meeting", "voting", "execution_vote") or (
+                    state["phase"] == "defense" and uid == state.get("speaker_id"))
+                overwrites[member] = discord.PermissionOverwrite(view_channel=True, send_messages=can_talk, read_message_history=True)
+            elif state["assignments"].get(str(uid)) == kind:
+                overwrites[member] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        for member in ghosts.values():
+            overwrites[member] = discord.PermissionOverwrite(view_channel=kind in ("main", "ghost"),
+                send_messages=kind == "ghost", read_message_history=kind in ("main", "ghost"),
+                send_messages_in_threads=False, create_public_threads=False, create_private_threads=False)
+        await room.edit(overwrites=overwrites, reason="마피아 게임 단계별 권한 갱신")
+    await sync_game_voice(guild, state)
+
+
+async def post_waiting(channel, note="게임 시작 대기 중"):
+    embed = discord.Embed(title="마피아 42", description=note, color=0x4A0E16)
+    files = []
+    url = os.environ.get("MAFIA_WAITING_IMAGE_URL", "").strip()
+    if url:
+        embed.set_image(url=url)
+    elif WAITING_IMAGE_PATH.is_file():
+        embed.set_image(url="attachment://waiting-banner.png")
+        files = [discord.File(WAITING_IMAGE_PATH, filename="waiting-banner.png")]
+    try:
+        message = await channel.send(embed=embed, files=files, view=StartGameView())
+    finally:
+        for file in files:
+            file.close()
+    save_lobby(channel.guild.id, channel.id, message.id, False, [])
+    return message
+
+
+class StartGameView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="게임시작", style=discord.ButtonStyle.success, custom_id="mafia:start")
+    async def start(self, interaction, button):
+        await start_game(interaction)
+
+
+class MyRoleView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="내 직업 확인", style=discord.ButtonStyle.secondary, custom_id="mafia:my_role")
+    async def show_role(self, interaction, button):
+        state = load_night(interaction.guild_id)
+        if state and state["phase"] not in INACTIVE_PHASES and (str(interaction.user.id) in state.get("ghosts", {}) or opted_out(interaction.guild_id, interaction.user.id)):
+            await interaction.response.send_message("당신은 귀신(관전자)입니다.", ephemeral=True)
+            return
+        role = state.get("assignments", {}).get(str(interaction.user.id)) if state else None
+        if not role or state["phase"] in ("idle", "ended", "resetting", "recruiting"):
+            await interaction.response.send_message("진행 중인 게임의 참가자가 아닙니다.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"당신은 **{ROLES[role].name}**입니다.", ephemeral=True)
+
+
+async def start_game(interaction):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("서버 관리 권한이 있는 관리자만 시작할 수 있습니다.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        try:
+            if game_stop_requested(interaction.guild_id):
+                raise ValueError("강제종료 정리가 필요합니다. /마피아 강제종료 또는 /마피아 세팅을 먼저 완료해 주세요.")
+            lobby = load_lobby(interaction.guild_id)
+            state = load_night(interaction.guild_id)
+            if state and state["phase"] not in ("idle", "ended"):
+                raise ValueError("이미 모집 또는 게임이 진행 중입니다.")
+            if not lobby or lobby[2] or interaction.message is None or interaction.message.id != lobby[1] or interaction.channel_id != lobby[0]:
+                raise ValueError("최신 대기 임베드의 게임시작 버튼을 사용해 주세요.")
+            rooms = await game_channels(interaction.guild)
+            voice = interaction.guild.get_channel(load_room_ids(interaction.guild_id).get("voice"))
+            if not isinstance(voice, discord.VoiceChannel) or not voice.permissions_for(interaction.guild.me).mute_members:
+                raise ValueError("세팅한 음성방과 봇의 멤버 음소거 권한을 확인해 주세요.")
+            for room in rooms.values():
+                permissions = room.permissions_for(interaction.guild.me)
+                if not all(getattr(permissions, name) for name in ("view_channel", "send_messages", "read_message_history", "embed_links", "attach_files", "manage_messages", "manage_roles")):
+                    raise ValueError("봇의 채널 권한과 메시지 관리·역할 관리 권한을 확인해 주세요.")
+            deadline = time.time() + RECRUIT_SECONDS
+            embed = recruitment_embed(interaction.message, [])
+            embed.description += f"\n모집 마감: <t:{int(deadline)}:R>"
+            await interaction.message.edit(embed=embed, view=RecruitmentView())
+            save_lobby(interaction.guild_id, lobby[0], lobby[1], True, [])
+            save_night(interaction.guild_id, {"phase": "recruiting", "deadline": deadline, "id": uuid4().hex, "game_id": uuid4().hex})
+            await interaction.followup.send("60초 동안 참가자를 모집합니다. 마감 때 6명 이상이면 즉시 시작합니다.", ephemeral=True)
+        except (ValueError, discord.HTTPException, sqlite3.Error) as error:
+            await interaction.followup.send(str(error) if isinstance(error, ValueError) else "모집을 시작하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
+
+
+async def finish_recruitment(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] not in ("recruiting", "starting"):
+            return
+        channel = await main_room(guild_id)
+        guild = channel.guild
+        if state["phase"] == "recruiting":
+            lobby = load_lobby(guild_id)
+            participants, names, avatars = [], {}, {}
+            for uid in lobby[3]:
+                try:
+                    member = guild.get_member(uid) or await guild.fetch_member(uid)
+                except discord.NotFound:
+                    continue
+                if not member.bot and not opted_out(guild_id, uid):
+                    participants.append(uid)
+                    names[str(uid)] = member.display_name
+                    avatars[str(uid)] = str(member.display_avatar.url)
+            save_lobby(guild_id, lobby[0], lobby[1], False, participants)
+            try:
+                message = await channel.fetch_message(lobby[1])
+                await message.edit(view=None)
+            except discord.NotFound:
+                pass
+            if len(participants) < MIN_PLAYERS:
+                await post_waiting(channel, f"모집이 종료되었습니다. 참가자 {len(participants)}명으로 최소 6명이 되지 않아 시작하지 않았습니다.\n관리자는 다시 모집할 수 있습니다.")
+                save_night(guild_id, {"phase": "idle"})
+                return
+            state.update(phase="starting", assignments=random_assignments(participants), alive=participants, names=names, avatars=avatars, ghosts={})
+            voice = channel.guild.get_channel(load_room_ids(guild_id).get("voice"))
+            if isinstance(voice, discord.VoiceChannel):
+                for member in voice.members:
+                    if not member.bot and member.id not in participants:
+                        state["ghosts"][str(member.id)] = "관전"
+            save_night(guild_id, state)
+        await start_night_locked(guild_id, state)
+
+
+async def start_night_locked(guild_id, state, announcement=None):
+    state.update(phase="night_preparing", id=uuid4().hex, mafia=[], police=[], doctors={}, police_submitted=False, morning_results_posted=False)
+    state.pop("defense_backup", None)
+    state["night_announcement"] = announcement
+    save_night(guild_id, state)
+    await complete_night_start_locked(guild_id, state)
+
+
+async def complete_night_start_locked(guild_id, state):
+    channel = await main_room(guild_id)
+    await set_game_access(channel.guild, state)
+    notice = state.get("night_announcement")
+    if notice:
+        if notice[0] == "투표 사망":
+            await send_event(channel, "투표 사망", f"<@{notice[1]}>")
+        else:
+            await channel.send(notice[1])
+            await send_event(channel, "밤")
+    else:
+        await send_event(channel, "밤", view=MyRoleView())
+    state.update(phase="night", deadline=time.time() + NIGHT_SECONDS)
+    save_night(guild_id, state)
+
+
+async def finish_night(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] not in ("night", "dawn"):
+            return
+        if state["phase"] == "night":
+            actions = NightActions(calculate_game_rules(len(state["assignments"])),
+                {int(k): v for k, v in state["assignments"].items()}, set(state["alive"]), set(state["mafia"]),
+                {int(k): v for k, v in state["doctors"].items()})
+            result = actions.resolve()
+            state["treatment_targets"] = sorted(result.saved | result.treated_without_attack)
+            state["result"] = {"killed": sorted(result.killed), "saved": sorted(result.saved), "treated_without_attack": sorted(result.treated_without_attack)}
+            for uid in result.killed:
+                mark_ghost(state, uid, "밤 사망")
+            state.update(phase="dawn", announced=[])
+            save_night(guild_id, state)
+        channel = await main_room(guild_id)
+        await set_game_access(channel.guild, state)
+        events = [("사망", uid) for uid in state["result"]["killed"]] + [("생존", uid) for uid in state["result"]["saved"]]
+        if not events:
+            events.append(("아침", 0))
+        for kind, uid in events:
+            key = f"{kind}:{uid}"
+            if key not in state["announced"]:
+                await send_event(channel, kind, f"<@{uid}>")
+                state["announced"].append(key)
+                save_night(guild_id, state)
+        state["morning_results_posted"] = True
+        save_night(guild_id, state)
+        winner = winner_of(state)
+        if winner:
+            await end_game_locked(guild_id, state, winner)
+        else:
+            await start_meeting_locked(guild_id, state)
+
+
+async def start_meeting_locked(guild_id, state):
+    channel = await main_room(guild_id)
+    state["phase"] = "meeting_preparing"
+    save_night(guild_id, state)
+    if not state.get("morning_results_posted"):
+        await send_event(channel, "아침")
+        state["morning_results_posted"] = True
+        save_night(guild_id, state)
+    state["phase"] = "meeting"
+    await set_game_access(channel.guild, state)
+    state["meeting_deadline"] = time.time() + MEETING_SECONDS
+    save_night(guild_id, state)
+    await channel.send("회의가 시작되었습니다. 회의 시간은 3분입니다.")
+
+
+async def start_meeting(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] != "day":
+            raise ValueError("아침에만 회의를 시작할 수 있습니다.")
+        await start_meeting_locked(guild_id, state)
+
+
+async def start_vote_locked(guild_id, state):
+    channel = await main_room(guild_id)
+    state["phase"] = "vote_preparing"
+    save_night(guild_id, state)
+    message = await send_event(channel, "투표", view=LiveVoteView())
+    state.update(phase="voting", votes={}, vote_id=uuid4().hex, vote_message_id=message.id)
+    await set_game_access(channel.guild, state)
+    state["deadline"] = time.time() + VOTE_SECONDS
+    save_night(guild_id, state)
+
+
+async def finish_vote(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] not in ("voting", "defense_preparing"):
+            return
+        channel = await main_room(guild_id)
+        if state["phase"] == "voting":
+            leaders = vote_leaders(state)
+            if len(leaders) != 1:
+                await start_night_locked(guild_id, state, ("동률", "동률 또는 유효한 투표가 없어 처형 없이 밤으로 넘어갑니다."))
+                return
+            state.update(phase="defense_preparing", speaker_id=leaders[0])
+            save_night(guild_id, state)
+        await send_event(channel, "최후의 반론", f"<@{state['speaker_id']}>")
+        state["phase"] = "defense"
+        await set_game_access(channel.guild, state)
+        state["deadline"] = time.time() + DEFENSE_SECONDS
+        save_night(guild_id, state)
+
+
+async def finish_defense(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] not in ("defense", "execution_preparing"):
+            return
+        channel = await main_room(guild_id)
+        state["phase"] = "execution_preparing"
+        save_night(guild_id, state)
+        await start_execution_vote(channel, state)
+
+
+async def finish_execution_vote(guild_id):
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state["phase"] not in ("execution_vote", "execution_result"):
+            return
+        channel = await main_room(guild_id)
+        if state["phase"] == "execution_vote":
+            state["executed"] = execution_verdict(state)
+            if state["executed"]:
+                mark_ghost(state, state["speaker_id"], "투표 사망")
+            state["phase"] = "execution_result"
+            save_night(guild_id, state)
+        winner = winner_of(state)
+        if winner:
+            if state["executed"]:
+                await send_event(channel, "투표 사망", f"<@{state['speaker_id']}>")
+            await end_game_locked(guild_id, state, winner)
+        elif state["executed"]:
+            await start_night_locked(guild_id, state, ("투표 사망", state["speaker_id"]))
+        else:
+            await start_night_locked(guild_id, state, ("부결", "처형이 부결되어 밤으로 넘어갑니다."))
+
+
+async def end_game_locked(guild_id, state, winner):
+    channel = await main_room(guild_id)
+    state.update(phase="ending", winner=winner)
+    save_night(guild_id, state)
+    await set_game_access(channel.guild, {"phase": "finished"})
+    await channel.send(embed=discord.Embed(title=f"{winner} 승리!", description="게임이 종료되었습니다. 10초 뒤 대화를 정리하고 대기 화면으로 돌아갑니다.", color=0x4A0E16))
+    state.update(phase="finished", deadline=time.time() + RESULT_SECONDS)
+    save_night(guild_id, state)
+
+
+async def reset_game_locked(guild_id, state):
+    state["phase"] = "resetting"
+    save_night(guild_id, state)
+    channel = await main_room(guild_id)
+    await set_game_access(channel.guild, state)
+    rooms = await game_channels(channel.guild)
+    for room in rooms.values():
+        await room.purge(limit=None, reason="마피아 게임 종료 후 대화 초기화")
+    for kind in ("mafia", "police", "doctor"):
+        await update_role_room_embed(rooms[kind], kind)
+    await post_ghost_intro(rooms["ghost"])
+    await post_waiting(rooms["main"])
+    with closing(report_connection()) as connection, connection:
+        connection.execute("DELETE FROM investigation_reports WHERE guild_id=?", (guild_id,))
+    clear_checklists(guild_id)
+    save_night(guild_id, {"phase": "idle"})
+
+
+async def tick_game(guild_id):
+    if game_stop_requested(guild_id):
+        return
+    state = load_night(guild_id)
+    if not state:
+        return
+    if state.get("ghost_access_pending") and state["phase"] not in INACTIVE_PHASES:
+        async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+            state = load_night(guild_id)
+            if state and state.get("ghost_access_pending") and state["phase"] not in INACTIVE_PHASES:
+                await reconcile_ghosts_locked(guild_id, state)
+        state = load_night(guild_id)
+    phase = state["phase"]
+    if phase in ("idle", "ended"):
+        return
+    deadline = state.get("meeting_deadline") if phase == "meeting" else state.get("deadline")
+    timed = {"recruiting", "night", "meeting", "voting", "defense", "execution_vote", "finished"}
+    if phase in timed and deadline is not None and deadline - time.time() > 0:
+        return
+    if phase in ("recruiting", "starting"):
+        await finish_recruitment(guild_id)
+    elif phase in ("night", "dawn"):
+        await finish_night(guild_id)
+    elif phase in ("voting", "defense_preparing"):
+        await finish_vote(guild_id)
+    elif phase in ("defense", "execution_preparing"):
+        await finish_defense(guild_id)
+    elif phase in ("execution_vote", "execution_result"):
+        await finish_execution_vote(guild_id)
+    else:
+        async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+            state = load_night(guild_id)
+            if not state or state["phase"] != phase:
+                return
+            if phase in ("meeting", "vote_preparing"):
+                if phase == "meeting" and state["meeting_deadline"] - time.time() > 0:
+                    return
+                await start_vote_locked(guild_id, state)
+            elif phase == "night_preparing":
+                await complete_night_start_locked(guild_id, state)
+            elif phase == "meeting_preparing":
+                await start_meeting_locked(guild_id, state)
+            elif phase == "ending":
+                await end_game_locked(guild_id, state, state["winner"])
+            elif phase in ("finished", "resetting"):
+                await reset_game_locked(guild_id, state)
+
+
+async def guild_clock(guild_id):
+    while not bot.is_closed():
+        try:
+            await tick_game(guild_id)
+        except Exception:
+            logging.exception("마피아 자동 진행 실패: %s", guild_id)
+        await asyncio.sleep(1)
+
+
+async def meeting_clock():
+    await bot.wait_until_ready()
+    tasks = {}
+    bot.game_tasks = tasks
+    try:
+        while not bot.is_closed():
+            for guild in bot.guilds:
+                if game_stop_requested(guild.id):
+                    continue
+                if guild.id not in tasks or tasks[guild.id].done():
+                    tasks[guild.id] = asyncio.create_task(guild_clock(guild.id))
+            for guild_id in set(tasks) - {guild.id for guild in bot.guilds}:
+                tasks.pop(guild_id).cancel()
+            await asyncio.sleep(1)
+    finally:
+        for task in tasks.values():
+            task.cancel()
+
+
+CHECKLIST_ROLES = {"mafia": "마피아", "police": "경찰", "doctor": "의사"}
+CHECKLIST_PAGE_SIZE = 4
+CHECKLIST_ICONS = {"mafia": "🔫", "police": "🚓", "doctor": "💉"}
+
+
+def checklist_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.execute("CREATE TABLE IF NOT EXISTS personal_checklists (guild_id INTEGER NOT NULL, game_id TEXT NOT NULL, owner_id INTEGER NOT NULL, target_id INTEGER NOT NULL, suspicion TEXT NOT NULL, PRIMARY KEY (guild_id, game_id, owner_id, target_id))")
+    connection.commit()
+    return connection
+
+
+def checklist_state(guild_id, owner_id, game_id=None):
+    state = load_night(guild_id)
+    if not state or state["phase"] in ("idle", "ended", "recruiting", "finished", "ending", "resetting") or str(owner_id) not in state.get("assignments", {}):
+        raise ValueError("진행 중인 게임의 참가자만 체크리스트를 사용할 수 있습니다.")
+    if game_id is not None and state.get("game_id") != game_id:
+        raise ValueError("이전 게임의 체크리스트입니다. /마피아 체크리스트로 다시 열어 주세요.")
+    if not state.get("game_id"):
+        state["game_id"] = uuid4().hex
+        save_night(guild_id, state)
+    return state
+
+
+def read_checklist(guild_id, game_id, owner_id):
+    with closing(checklist_connection()) as connection:
+        return dict(connection.execute("SELECT target_id, suspicion FROM personal_checklists WHERE guild_id=? AND game_id=? AND owner_id=?", (guild_id, game_id, owner_id)).fetchall())
+
+
+def write_checklist(guild_id, game_id, owner_id, target_id, suspicion):
+    if suspicion not in (*CHECKLIST_ROLES, "clear"):
+        raise ValueError("선택할 수 없는 직업입니다.")
+    with closing(checklist_connection()) as connection, connection:
+        if suspicion == "clear":
+            connection.execute("DELETE FROM personal_checklists WHERE guild_id=? AND game_id=? AND owner_id=? AND target_id=?", (guild_id, game_id, owner_id, target_id))
+        else:
+            connection.execute("INSERT INTO personal_checklists VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, game_id, owner_id, target_id) DO UPDATE SET suspicion=excluded.suspicion", (guild_id, game_id, owner_id, target_id, suspicion))
+
+
+def clear_checklists(guild_id):
+    with closing(checklist_connection()) as connection, connection:
+        connection.execute("DELETE FROM personal_checklists WHERE guild_id=?", (guild_id,))
+
+
+class ChecklistModal(discord.ui.Modal):
+    def __init__(self, guild_id, owner_id, state, page=0):
+        players = sorted(int(uid) for uid in state["assignments"])
+        self.pages = max(1, (len(players) + 4) // 5)
+        self.page = min(max(page, 0), self.pages - 1)
+        super().__init__(title=f"체크리스트 · {self.page + 1}/{self.pages}", timeout=900)
+        self.guild_id, self.owner_id, self.game_id = guild_id, owner_id, state["game_id"]
+        self.selections = {}
+        records = read_checklist(guild_id, self.game_id, owner_id)
+        for uid in players[self.page * 5:(self.page + 1) * 5]:
+            current = records.get(uid, "clear")
+            options = [discord.SelectOption(label=label, value=value, emoji=CHECKLIST_ICONS.get(value, "❓"), default=current == value)
+                       for value, label in (("clear", "미지정"), *CHECKLIST_ROLES.items())]
+            select = discord.ui.Select(options=options, min_values=1, max_values=1)
+            name = state.get("names", {}).get(str(uid), str(uid))
+            status = " · 사망" if uid not in state["alive"] else ""
+            self.add_item(discord.ui.Label(text=f"{name[:35]}{status}", component=select))
+            self.selections[uid] = select
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if interaction.guild_id != self.guild_id or interaction.user.id != self.owner_id:
+                raise ValueError("본인의 체크리스트만 저장할 수 있습니다.")
+            async with lobby_locks.setdefault(self.guild_id, asyncio.Lock()):
+                state = checklist_state(self.guild_id, self.owner_id, self.game_id)
+                choices = {}
+                for uid, select in self.selections.items():
+                    if str(uid) not in state["assignments"] or len(select.values) != 1 or select.values[0] not in (*CHECKLIST_ROLES, "clear"):
+                        raise ValueError("선택 내용을 확인해 주세요.")
+                    choices[uid] = select.values[0]
+                with closing(checklist_connection()) as connection, connection:
+                    for uid, choice in choices.items():
+                        if choice == "clear":
+                            connection.execute("DELETE FROM personal_checklists WHERE guild_id=? AND game_id=? AND owner_id=? AND target_id=?", (self.guild_id, self.game_id, self.owner_id, uid))
+                        else:
+                            connection.execute("INSERT INTO personal_checklists VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, game_id, owner_id, target_id) DO UPDATE SET suspicion=excluded.suspicion", (self.guild_id, self.game_id, self.owner_id, uid, choice))
+                await interaction.followup.send("체크리스트를 저장했습니다.", ephemeral=True,
+                    view=ChecklistPages(self.guild_id, self.owner_id, self.game_id, self.page, self.pages))
+        except (ValueError, sqlite3.Error) as error:
+            await interaction.followup.send(str(error) if isinstance(error, ValueError) else "저장하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+
+
+class ChecklistPages(discord.ui.View):
+    def __init__(self, guild_id, owner_id, game_id, page, pages):
+        super().__init__(timeout=900)
+        self.guild_id, self.owner_id, self.game_id = guild_id, owner_id, game_id
+        for label, target in (("◀", page - 1), ("다시 열기", page), ("▶", page + 1)):
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, disabled=not 0 <= target < pages)
+            async def open_page(interaction, selected=target):
+                try:
+                    if interaction.guild_id != self.guild_id or interaction.user.id != self.owner_id:
+                        raise ValueError("본인의 체크리스트만 열 수 있습니다.")
+                    state = checklist_state(self.guild_id, self.owner_id, self.game_id)
+                    await interaction.response.send_modal(ChecklistModal(self.guild_id, self.owner_id, state, selected))
+                except ValueError as error:
+                    await interaction.response.send_message(str(error), ephemeral=True)
+            button.callback = open_page
+            self.add_item(button)
+
+
+@mafia_commands.command(name="체크리스트", description="참가자별 의심 직업을 기록하는 개인 팝업을 엽니다.")
+@app_commands.guild_only()
+@app_commands.describe(페이지="참가자 5명씩 표시합니다. 기본값은 1페이지입니다.")
+async def open_checklist(interaction: discord.Interaction, 페이지: app_commands.Range[int, 1] = 1):
+    try:
+        state = checklist_state(interaction.guild_id, interaction.user.id)
+        await interaction.response.send_modal(ChecklistModal(interaction.guild_id, interaction.user.id, state, 페이지 - 1))
+    except (ValueError, sqlite3.Error) as error:
+        await interaction.response.send_message(str(error) if isinstance(error, ValueError) else "체크리스트를 열지 못했습니다.", ephemeral=True)
+
+
+def game_stop_requested(guild_id, value=None):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS emergency_stops (guild_id INTEGER PRIMARY KEY)")
+        if value is True:
+            connection.execute("INSERT OR IGNORE INTO emergency_stops VALUES (?)", (guild_id,))
+        elif value is False:
+            connection.execute("DELETE FROM emergency_stops WHERE guild_id=?", (guild_id,))
+        return connection.execute("SELECT 1 FROM emergency_stops WHERE guild_id=?", (guild_id,)).fetchone() is not None
+
+
+@mafia_commands.command(name="조사결과띄우기", description="가장 최근에 확정된 조사 결과를 경찰방에 다시 띄웁니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def repost_investigation(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            if not state or state["phase"] in ("idle", "ended", "recruiting", "resetting", "stopped", "finished", "ending") or game_stop_requested(interaction.guild_id):
+                raise ValueError("진행 중인 게임의 조사 결과가 없습니다.")
+            entries = state.get("latest_investigation", {}).get("entries")
+            if not entries and state.get("police_submitted") and state.get("police"):
+                entries = [{"user_id": uid, "name": state["names"].get(str(uid), str(uid)), "is_mafia": state["assignments"].get(str(uid)) == "mafia"} for uid in state["police"]]
+            if not entries:
+                raise ValueError("아직 확정된 조사 결과가 없습니다.")
+            channel_id = load_room_ids(interaction.guild_id).get("police")
+            if channel_id is None:
+                raise ValueError("경찰방이 설정되지 않았습니다.")
+            channel = interaction.guild.get_channel(channel_id) or await interaction.guild.fetch_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                raise ValueError("경찰방을 찾을 수 없습니다.")
+            await send_investigation_report(channel, entries)
+        await interaction.followup.send("확정된 조사 결과를 경찰방에 다시 띄웠습니다.", ephemeral=True)
+    except (ValueError, discord.HTTPException, sqlite3.Error, OSError) as error:
+        await interaction.followup.send(str(error) if isinstance(error, ValueError) else "결과를 보내지 못했습니다. 경찰방 권한과 이미지 파일을 확인한 뒤 다시 실행해 주세요.", ephemeral=True)
+
+
+@mafia_commands.command(name="강제종료", description="게임을 즉시 중단하고 게임방을 대기 상태로 초기화합니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def force_end_game(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild_id = interaction.guild_id
+    try:
+        game_stop_requested(guild_id, True)
+        task = getattr(bot, "game_tasks", {}).get(guild_id)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+            save_night(guild_id, {"phase": "stopped"})
+            lobby = load_lobby(guild_id)
+            if lobby:
+                save_lobby(guild_id, lobby[0], lobby[1], False, [])
+            channels = {channel.id: channel for channel in await interaction.guild.fetch_channels()}
+            saved = load_room_ids(guild_id)
+            errors = []
+            for kind in ("main", "mafia", "police", "doctor", "ghost"):
+                room = channels.get(saved.get(kind))
+                if not isinstance(room, discord.TextChannel):
+                    continue
+                try:
+                    await room.edit(overwrites={
+                        interaction.guild.default_role: discord.PermissionOverwrite(view_channel=kind == "main", send_messages=False,
+                            send_messages_in_threads=False, create_public_threads=False, create_private_threads=False),
+                        interaction.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                            embed_links=True, attach_files=True, manage_messages=True),
+                    }, reason="관리자 강제종료")
+                    await room.purge(limit=None, reason="관리자 강제종료 후 초기화")
+                    if kind == "main":
+                        await post_waiting(room, "관리자가 게임을 종료했습니다. 게임 시작 대기 중")
+                    elif kind == "ghost":
+                        await post_ghost_intro(room)
+                    else:
+                        await update_role_room_embed(room, kind)
+                except (discord.HTTPException, OSError, sqlite3.Error):
+                    errors.append(kind)
+                    logging.exception("강제종료 정리 실패: %s / %s", guild_id, kind)
+            clear_checklists(guild_id)
+            await restore_ghost_mutes(interaction.guild)
+            with closing(report_connection()) as connection, connection:
+                connection.execute("DELETE FROM investigation_reports WHERE guild_id=?", (guild_id,))
+            if errors:
+                await interaction.followup.send("게임은 중단했습니다. 일부 방을 정리하지 못해 중단 상태를 유지합니다. 봇 권한을 확인한 뒤 /마피아 강제종료를 다시 실행해 주세요.", ephemeral=True)
+                return
+            save_night(guild_id, {"phase": "idle"})
+            game_stop_requested(guild_id, False)
+        await interaction.followup.send("게임을 강제종료하고 남아 있는 게임방을 초기화했습니다. 삭제된 방이 있다면 /마피아 세팅으로 다시 준비해 주세요.", ephemeral=True)
+    except (discord.HTTPException, sqlite3.Error, OSError):
+        logging.exception("강제종료 중 오류: %s", guild_id)
+        await interaction.followup.send("강제종료 처리 중 오류가 발생했습니다. 권한을 확인한 뒤 다시 실행해 주세요. 저장된 중단 요청은 자동 진행을 차단합니다.", ephemeral=True)
+
+
+SPECTATOR_SUFFIX = " (관전자)"
+INACTIVE_PHASES = {"idle", "ended", "recruiting", "ending", "finished", "resetting", "stopped"}
+
+
+def spectator_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.execute("CREATE TABLE IF NOT EXISTS spectator_preferences (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, opted_out INTEGER NOT NULL, original_nick TEXT, applied_nick TEXT, PRIMARY KEY (guild_id, user_id))")
+    connection.commit()
+    return connection
+
+
+def spectator_preference(guild_id, user_id):
+    with closing(spectator_connection()) as connection:
+        return connection.execute("SELECT opted_out, original_nick, applied_nick FROM spectator_preferences WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
+
+
+def opted_out(guild_id, user_id):
+    preference = spectator_preference(guild_id, user_id)
+    return bool(preference and preference[0])
+
+
+def save_spectator_choice(member, enabled):
+    previous = spectator_preference(member.guild.id, member.id)
+    original = previous[1] if previous and (previous[0] or previous[2]) else member.nick
+    if enabled:
+        base = member.nick or member.global_name or member.name
+        if base.endswith(SPECTATOR_SUFFIX):
+            base = base[:-len(SPECTATOR_SUFFIX)]
+        applied = base[:32 - len(SPECTATOR_SUFFIX)] + SPECTATOR_SUFFIX
+    else:
+        applied = previous[2] if previous else None
+    with closing(spectator_connection()) as connection, connection:
+        connection.execute("INSERT INTO spectator_preferences VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET opted_out=excluded.opted_out, original_nick=excluded.original_nick, applied_nick=excluded.applied_nick", (member.guild.id, member.id, int(enabled), original, applied))
+
+
+async def sync_spectator_nickname(member):
+    preference = spectator_preference(member.guild.id, member.id)
+    if not preference:
+        return True
+    enabled, original, applied = preference
+    if enabled:
+        target = applied
+    elif applied and member.nick == applied:
+        target = original
+    elif member.nick and member.nick.endswith(SPECTATOR_SUFFIX):
+        target = member.nick[:-len(SPECTATOR_SUFFIX)] or None
+    else:
+        target = member.nick
+    try:
+        if member.nick != target:
+            await member.edit(nick=target, reason="마피아 불참 설정 변경")
+    except discord.HTTPException:
+        return False
+    if not enabled:
+        with closing(spectator_connection()) as connection, connection:
+            connection.execute("UPDATE spectator_preferences SET original_nick=NULL, applied_nick=NULL WHERE guild_id=? AND user_id=?", (member.guild.id, member.id))
+    return True
+
+
+def mark_ghost(state, user_id, reason):
+    ghosts = state.setdefault("ghosts", {})
+    ghosts.setdefault(str(user_id), reason)
+    state["alive"] = [uid for uid in state.get("alive", []) if uid != user_id]
+    state["mafia"] = [uid for uid in state.get("mafia", []) if uid != user_id]
+    state["doctors"] = {uid: target for uid, target in state.get("doctors", {}).items() if int(uid) != user_id and target != user_id}
+    state["votes"] = {uid: target for uid, target in state.get("votes", {}).items() if int(uid) != user_id and target != user_id}
+    state.get("execution_votes", {}).pop(str(user_id), None)
+
+
+async def reconcile_ghosts_locked(guild_id, state):
+    channel = await main_room(guild_id)
+    await set_game_access(channel.guild, state)
+    winner = winner_of(state)
+    if winner:
+        await end_game_locked(guild_id, state, winner)
+    elif state["phase"] in ("defense", "defense_preparing", "execution_vote", "execution_preparing") and state.get("speaker_id") not in state["alive"]:
+        await start_night_locked(guild_id, state, ("귀신", "최후의 반론 대상자가 귀신이 되어 처형 없이 밤으로 넘어갑니다."))
+    state["ghost_access_pending"] = False
+    save_night(guild_id, state)
+
+
+async def make_member_ghost_locked(member, state, reason):
+    mark_ghost(state, member.id, reason)
+    state.setdefault("names", {})[str(member.id)] = member.display_name
+    state["ghost_access_pending"] = True
+    save_night(member.guild.id, state)
+    await reconcile_ghosts_locked(member.guild.id, state)
+
+
+async def remove_recruit_locked(guild_id, user_id):
+    lobby = load_lobby(guild_id)
+    if not lobby or not lobby[2] or user_id not in lobby[3]:
+        return
+    participants = [uid for uid in lobby[3] if uid != user_id]
+    save_lobby(guild_id, lobby[0], lobby[1], True, participants)
+    channel = await main_room(guild_id)
+    message = await channel.fetch_message(lobby[1])
+    state = load_night(guild_id)
+    embed = recruitment_embed(message, participants)
+    if state and state.get("deadline"):
+        embed.description += f"\n모집 마감: <t:{int(state['deadline'])}:R>"
+    await message.edit(embed=embed, view=RecruitmentView())
+
+
+async def change_spectator_choice(interaction, enabled):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild_id = interaction.guild_id
+    try:
+        async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+            save_spectator_choice(interaction.user, enabled)
+            state = load_night(guild_id)
+            nickname_ok = await sync_spectator_nickname(interaction.user)
+            active = state and state["phase"] not in INACTIVE_PHASES and not game_stop_requested(guild_id)
+            if enabled:
+                await remove_recruit_locked(guild_id, interaction.user.id)
+            if active and (enabled or interaction.user.id not in state.get("alive", [])):
+                await make_member_ghost_locked(interaction.user, state, "불참" if enabled else "중도참여")
+            if enabled:
+                message = "불참을 설정했습니다. /마피아 중참을 사용하기 전까지 다음 게임에서도 관전자로 유지됩니다."
+            elif active and interaction.user.id not in state.get("alive", []):
+                message = "영구 불참을 해제했습니다. 이번 판은 귀신으로 관전하고 다음 판부터 참가할 수 있습니다."
+            else:
+                message = "불참을 해제했습니다. 모집 중에는 게임참가 버튼으로 신청해 주세요."
+            if not nickname_ok:
+                message += "\n참가 설정은 저장했지만 닉네임을 바꾸지 못했습니다. 봇의 닉네임 관리 권한과 역할 순서를 확인해 주세요. 서버 소유자의 닉네임은 봇이 변경할 수 없습니다."
+        await interaction.followup.send(message, ephemeral=True)
+    except (discord.HTTPException, sqlite3.Error, OSError, ValueError):
+        logging.exception("관전자 설정 처리 실패: %s", guild_id)
+        await interaction.followup.send("설정 처리 중 오류가 발생했습니다. 저장된 불참 여부는 유지됩니다. 닉네임·채널 권한을 확인하고 다시 시도해 주세요.", ephemeral=True)
+
+
+@mafia_commands.command(name="불참", description="해제할 때까지 영구 관전자로 설정하고 닉네임에 (관전자)를 붙입니다.")
+@app_commands.guild_only()
+async def opt_out_game(interaction: discord.Interaction):
+    await change_spectator_choice(interaction, True)
+
+
+@mafia_commands.command(name="중참", description="영구 불참을 해제합니다. 진행 중인 게임에는 귀신으로 참여합니다.")
+@app_commands.guild_only()
+async def opt_in_game(interaction: discord.Interaction):
+    await change_spectator_choice(interaction, False)
+
+
+async def on_voice_state_update(member, before, after):
+    if member.bot:
+        return
+    voice_id = load_room_ids(member.guild.id).get("voice")
+    before_id = before.channel.id if before.channel else None
+    after_id = after.channel.id if after.channel else None
+    if voice_id is None or voice_id not in (before_id, after_id):
+        if after_id is not None:
+            try:
+                await set_owned_mute(member, False)
+            except discord.HTTPException:
+                logging.exception("게임 음소거 복구 실패: %s", member.id)
+        return
+    if before_id == after_id and (before.mute == after.mute or after.mute):
+        return
+    snapshot = load_night(member.guild.id)
+    game_id = snapshot.get("game_id") if snapshot else None
+    try:
+        async with lobby_locks.setdefault(member.guild.id, asyncio.Lock()):
+            if after_id == voice_id:
+                await sync_spectator_nickname(member)
+            state = load_night(member.guild.id)
+            if not state or state["phase"] in INACTIVE_PHASES or game_stop_requested(member.guild.id):
+                await restore_ghost_mutes(member.guild, member)
+                return
+            if state.get("game_id") != game_id:
+                return
+            if before_id == voice_id and after_id != voice_id and member.id in state.get("alive", []):
+                await make_member_ghost_locked(member, state, "음성방 이탈")
+            elif after_id == voice_id and (member.id not in state.get("alive", []) or opted_out(member.guild.id, member.id)):
+                await make_member_ghost_locked(member, state, "불참" if opted_out(member.guild.id, member.id) else "중도참여")
+            await sync_member_voice(member, state)
+    except (discord.HTTPException, sqlite3.Error, OSError, ValueError):
+        logging.exception("음성방 귀신 전환 처리 실패: %s / %s", member.guild.id, member.id)
+
+
+async def post_ghost_intro(room):
+    await room.send(embed=discord.Embed(title="귀신방", description="직업방의 대화 기록이 표시됩니다.", color=0x777777))
+
+
+def voice_mute_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.execute("CREATE TABLE IF NOT EXISTS game_voice_mutes (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id))")
+    connection.commit()
+    return connection
+
+
+async def set_owned_mute(member, muted):
+    voice = member.voice
+    if voice is None or voice.channel is None:
+        return
+    with closing(voice_mute_connection()) as connection:
+        owned = connection.execute("SELECT 1 FROM game_voice_mutes WHERE guild_id=? AND user_id=?", (member.guild.id, member.id)).fetchone()
+    if muted:
+        if not voice.mute:
+            with closing(voice_mute_connection()) as connection, connection:
+                connection.execute("INSERT OR IGNORE INTO game_voice_mutes VALUES (?, ?)", (member.guild.id, member.id))
+            await member.edit(mute=True, reason="마피아 게임 발언 제한")
+    elif owned:
+        if voice.mute:
+            await member.edit(mute=False, reason="마피아 게임 발언 제한 해제")
+        with closing(voice_mute_connection()) as connection, connection:
+            connection.execute("DELETE FROM game_voice_mutes WHERE guild_id=? AND user_id=?", (member.guild.id, member.id))
+
+
+async def restore_ghost_mutes(guild, member=None):
+    if member is not None:
+        await set_owned_mute(member, False)
+        return
+    with closing(voice_mute_connection()) as connection:
+        user_ids = [row[0] for row in connection.execute("SELECT user_id FROM game_voice_mutes WHERE guild_id=?", (guild.id,))]
+    for uid in user_ids:
+        target = guild.get_member(uid)
+        if target is not None:
+            await set_owned_mute(target, False)
+
+
+async def sync_member_voice(member, state):
+    voice_id = load_room_ids(member.guild.id).get("voice")
+    if not member.voice or not member.voice.channel:
+        return
+    active = state and state["phase"] not in INACTIVE_PHASES and not game_stop_requested(member.guild.id)
+    muted = False
+    if active and member.voice.channel.id == voice_id and not member.bot:
+        phase = state["phase"]
+        muted = member.id not in state.get("alive", []) or opted_out(member.guild.id, member.id)
+        muted = muted or phase in ("starting", "night_preparing", "night", "dawn", "defense_preparing", "execution_preparing")
+        muted = muted or (phase == "defense" and member.id != state.get("speaker_id"))
+    await set_owned_mute(member, muted)
+
+
+async def sync_game_voice(guild, state):
+    voice = guild.get_channel(load_room_ids(guild.id).get("voice"))
+    if isinstance(voice, discord.VoiceChannel):
+        for member in voice.members:
+            await sync_member_voice(member, state)
+    if state["phase"] in INACTIVE_PHASES:
+        await restore_ghost_mutes(guild)
+
+
+async def on_message(message):
+    if message.guild is None or message.author.bot or message.webhook_id:
+        return
+    guild_id = message.guild.id
+    saved = load_room_ids(guild_id)
+    kind = next((kind for kind in ("mafia", "police", "doctor") if saved.get(kind) == message.channel.id), None)
+    if kind is None:
+        return
+    snapshot = load_night(guild_id)
+    if not snapshot or snapshot["phase"] in INACTIVE_PHASES:
+        return
+    async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+        state = load_night(guild_id)
+        if not state or state.get("game_id") != snapshot.get("game_id") or state["phase"] in INACTIVE_PHASES or game_stop_requested(guild_id):
+            return
+        room = message.guild.get_channel(saved.get("ghost"))
+        if not isinstance(room, discord.TextChannel):
+            return
+        colors = {"mafia": 0xE53935, "police": 0x3498DB, "doctor": 0x66BB6A}
+        content = message.content
+        if message.attachments:
+            content += "\n" + "\n".join(attachment.url for attachment in message.attachments)
+        content = content or "(텍스트 없는 메시지)"
+        try:
+            for start in range(0, len(content), 3800):
+                embed = discord.Embed(description=f"<@{message.author.id}>\n{content[start:start + 3800]}", color=colors[kind], timestamp=message.created_at)
+                embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
+                embed.set_footer(text=f"{ROLES[kind].name}방")
+                await room.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logging.exception("귀신방 대화 전달 실패: %s / %s", guild_id, message.id)
+
+
+class MafiaFeature:
+    def __init__(self, client):
+        self.client = client
+        self.task = None
+
+    async def setup(self):
+        initialize_lobbies()
+        for view in (StartGameView(), MyRoleView(), ExecutionVoteView(), LiveVoteView(), RecruitmentView(), InvestigationResultView()):
+            self.client.add_view(view)
+        for kind in ("mafia", "police", "doctor"):
+            self.client.add_view(RoleActionView(kind))
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(meeting_clock())
+
+    async def close(self):
+        tasks = list(getattr(self.client, "game_tasks", {}).values())
+        if self.task is not None:
+            tasks.append(self.task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.task = None
+
+    async def voice_update(self, member, before, after):
+        await on_voice_state_update(member, before, after)
+
+    async def message(self, message):
+        await on_message(message)
+
+    def protects_channel(self, guild_id, channel_id):
+        rooms = load_room_ids(guild_id)
+        return channel_id in {rooms.get(kind) for kind in ("main", "mafia", "police", "doctor", "ghost")}
+
+
+def register(client):
+    global bot
+    if bot is not None and bot is not client:
+        raise RuntimeError("마피아 기능은 하나의 도화 클라이언트에만 등록할 수 있습니다.")
+    bot = client
+    if client.tree.get_command("마피아") is None:
+        client.tree.add_command(mafia_commands)
+    return MafiaFeature(client)

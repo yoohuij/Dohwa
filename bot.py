@@ -10,12 +10,20 @@ from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
 from nickname_reset import register as register_nickname_reset
 from profile_card import ProfileStore, register as register_profile
+from mafia import register as register_mafia
 
 
 class DohwaCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction):
         bot = self.client
         command = interaction.command.qualified_name if interaction.command else None
+        if command and command.startswith("마피아 ") and interaction.guild_id is not None:
+            if command in ("마피아 시간증가", "마피아 시간감축", "마피아 체크리스트", "마피아 불참", "마피아 중참"):
+                return True
+            if interaction.permissions.manage_guild:
+                return True
+            await interaction.response.send_message("서버 관리 권한이 필요합니다.", ephemeral=True)
+            return False
         if command in ('외활요청', '외활시간측정', '정보') and interaction.guild_id is not None:
             return True
         if interaction.user.id == bot.owner_id or bot.has_role_category(interaction, '서버장'):
@@ -34,7 +42,10 @@ class DohwaBot(discord.Client):
     def __init__(self, *, members_intent=False):
         intents = discord.Intents.default()
         intents.members = members_intent
+        intents.message_content = True
+        intents.voice_states = True
         super().__init__(intents=intents)
+        self.mafia = None
         self.away = None
         self.activity_tracker = None
         self.profile_store = None
@@ -48,6 +59,7 @@ class DohwaBot(discord.Client):
         info = await self.application_info()
         self.owner_id = info.team.owner_id if info.team else info.owner.id
         self.away = AwayFeature(self)
+        await self.mafia.setup()
         await self.tree.sync()
 
     def has_role_category(self, interaction, *categories):
@@ -59,10 +71,14 @@ class DohwaBot(discord.Client):
     async def on_voice_state_update(self, member, before, after):
         if self.activity_tracker:
             self.activity_tracker.reconcile()
+        if self.mafia:
+            await self.mafia.voice_update(member, before, after)
 
     async def on_message(self, message):
         if self.activity_tracker:
             self.activity_tracker.message(message)
+        if self.mafia:
+            await self.mafia.message(message)
 
     async def on_disconnect(self):
         if self.activity_tracker:
@@ -73,6 +89,8 @@ class DohwaBot(discord.Client):
             await self.activity_tracker.ready()
 
     async def close(self):
+        if self.mafia:
+            await self.mafia.close()
         if self.away:
             self.away.close()
             self.away = None
@@ -161,6 +179,9 @@ async def sync_permissions(interaction: discord.Interaction):
                         continue
                     try:
                         channel = await guild.fetch_channel(original.id)
+                        if bot.mafia and bot.mafia.protects_channel(guild.id, channel.id):
+                            excluded += 1
+                            continue
                         if channel.category_id is None:
                             excluded += 1
                             continue
@@ -210,6 +231,7 @@ async def sync_permissions(interaction: discord.Interaction):
 register_away(bot)
 register_profile(bot)
 register_nickname_reset(bot)
+bot.mafia = register_mafia(bot)
 
 
 def main():
@@ -224,4 +246,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
