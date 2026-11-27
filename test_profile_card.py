@@ -4,7 +4,7 @@ import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace as N
 
-from PIL import Image
+from PIL import Image, ImageColor
 from profile_card import ProfileStore, background, render_card, target_for, COLORS
 
 
@@ -58,8 +58,11 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(image.size,(1460,560))
                 self.assertEqual(image.getpixel((178,100)),(255,0,255))
                 self.assertEqual(image.getpixel((357,459)),(255,0,255))
-                self.assertEqual(image.getpixel((177,100)),(23,27,35))
                 base = background(category)
+                self.assertEqual(image.getpixel((177,100)),base.getpixel((177,100)))
+                if category != '서버원':
+                    palette = {color for _, color in base.getcolors(maxcolors=1024)}
+                    self.assertIn(ImageColor.getrgb(COLORS[category]), palette)
                 self.assertEqual(image.getpixel((532,165)),base.getpixel((532,165)))
                 self.assertEqual(image.getpixel((1370,165)),base.getpixel((1370,165)))
                 self.assertNotEqual(image.getpixel((950,165)),base.getpixel((950,165)))

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import discord
 from discord import app_commands
-from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from activity import format_activity_time
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
@@ -77,10 +77,15 @@ class ProfileStore:
 @lru_cache(maxsize=12)
 def background(category):
     with Image.open(ASSETS / 'profile_background.jpg') as source:
-        smoke = ImageOps.fit(source.convert('L'), SIZE, method=Image.Resampling.LANCZOS)
+        base = ImageOps.fit(source.convert('RGB'), SIZE, method=Image.Resampling.LANCZOS)
+    if category == '서버원':
+        return base
+    red, green, blue = base.split()
+    smoke = ImageChops.darker(ImageChops.darker(red, green), blue)
+    smoke = smoke.point([round(255 * max(0, min(1, (value - 70) / 185))**2.4)
+                         for value in range(256)])
     color = COLORS.get(category, COLORS['서버원'])
-    texture = ImageOps.colorize(smoke, '#101319', '#363d49')
-    return Image.blend(texture, Image.new('RGB', SIZE, color), 0.16)
+    return ImageOps.colorize(smoke, color, '#ffffff')
 
 
 def draw_faded_line(canvas, left, right, y, color):
@@ -111,11 +116,9 @@ def draw_fit(draw, text, box, size, color, align='left'):
 
 def render_card(avatar, nickname, server_name, category, seconds, available_hours, *, usable_seconds):
     canvas = background(category).copy()
-    base_color = ImageColor.getrgb(COLORS.get(category, COLORS['서버원']))
-    accent = tuple(round(channel * 0.62 + 255 * 0.38) for channel in base_color)
-    ink = '#f3f6ff'
+    ink = '#10264c' if category in ('서버원', '활동팀', '뉴관팀') else '#f3f6ff'
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle(PHOTO_FRAME, radius=26, fill='#171b23', outline=accent, width=4)
+    draw.rounded_rectangle(PHOTO_FRAME, radius=26, outline='#ecf4ff', width=2)
     with Image.open(io.BytesIO(avatar)) as source:
         photo = ImageOps.contain(source.convert('RGBA'), PHOTO_SIZE, method=Image.Resampling.LANCZOS)
     left, top, right, bottom = PHOTO_FRAME
@@ -123,13 +126,13 @@ def render_card(avatar, nickname, server_name, category, seconds, available_hour
     canvas.paste(photo, position, photo.getchannel('A'))
 
     draw_fit(draw, nickname, (532,66,1370,143), 62, ink)
-    draw_faded_line(canvas, 532, 1370, 165, accent)
+    draw_faded_line(canvas, 532, 1370, 165, ink)
     total = format_activity_time(seconds)
     usable = format_activity_time(usable_seconds)
     draw_fit(draw, f'활동시간 : {total} | 사용 가능 {usable}', (532,204,1370,257), 37, ink)
     draw_fit(draw, f'외활 가능 시간 : {max(0,int(available_hours))}시간', (532,284,1370,337), 37, ink)
-    draw_fit(draw, f'직책 : {category}', (532,364,1370,417), 37, accent)
-    draw_faded_line(canvas, 1085, 1425, 447, accent)
+    draw_fit(draw, f'직책 : {category}', (532,364,1370,417), 37, ink)
+    draw_faded_line(canvas, 1085, 1425, 447, ink)
     draw_fit(draw, server_name, (1085,459,1425,507), 29, ink, 'center')
     output = io.BytesIO()
     canvas.save(output,format='PNG',optimize=True)
