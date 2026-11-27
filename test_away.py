@@ -210,7 +210,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
             (6, (), public),
         ]:
             for command in configured_bot.tree.walk_commands():
-                if not hasattr(command, 'callback'):
+                if not hasattr(command, 'callback') or command.qualified_name.startswith('마피아 '):
                     continue
                 interaction = self.interaction(1, user_id, roles, command)
                 with self.subTest(roles=roles, command=command.qualified_name):

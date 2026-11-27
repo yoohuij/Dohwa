@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from activity import ActivityClock, ActivityStore
 from bot import DohwaBot
@@ -82,6 +82,7 @@ class BotSetupTests(unittest.IsolatedAsyncioTestCase):
             database = Path(directory) / 'activity.sqlite3'
             application = SimpleNamespace(team=None, owner=SimpleNamespace(id=42))
             async with DohwaBot() as bot:
+                bot.mafia = SimpleNamespace(setup=AsyncMock(), close=AsyncMock())
                 with (
                     patch.dict('os.environ', {'ACTIVITY_DATABASE_PATH': str(database)}),
                     patch.object(bot, 'application_info', return_value=application),

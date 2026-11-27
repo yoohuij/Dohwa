@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
 from nickname_reset import register as register_nickname_reset
+from server_compare import register as register_server_compare
 from profile_card import ProfileStore, register as register_profile
 from mafia import register as register_mafia
 
@@ -231,6 +232,7 @@ async def sync_permissions(interaction: discord.Interaction):
 register_away(bot)
 register_profile(bot)
 register_nickname_reset(bot)
+register_server_compare(bot)
 bot.mafia = register_mafia(bot)
 
 
