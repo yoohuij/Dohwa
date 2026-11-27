@@ -12,8 +12,8 @@ from activity import format_activity_time
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
 SIZE = (1460, 560)
-PHOTO_FRAME = (74, 86, 462, 474)
-PHOTO_SIZE = (360, 360)
+PHOTO_FRAME = (54, 66, 482, 494)
+PHOTO_SIZE = (400, 400)
 CATEGORIES = ('서버장','총관리자','단속팀장','단속팀','홍보팀장','홍보팀',
               '활동팀장','활동팀','뉴관팀장','뉴관팀')
 COLORS = {

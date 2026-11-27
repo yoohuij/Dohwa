@@ -56,10 +56,10 @@ class ProfileTests(unittest.TestCase):
                                category,0,0,usable_seconds=0)
             with Image.open(io.BytesIO(card)) as image:
                 self.assertEqual(image.size,(1460,560))
-                self.assertEqual(image.getpixel((178,100)),(255,0,255))
-                self.assertEqual(image.getpixel((357,459)),(255,0,255))
+                self.assertEqual(image.getpixel((168,80)),(255,0,255))
+                self.assertEqual(image.getpixel((367,479)),(255,0,255))
                 base = background(category)
-                self.assertEqual(image.getpixel((177,100)),base.getpixel((177,100)))
+                self.assertEqual(image.getpixel((167,80)),base.getpixel((167,80)))
                 if category != '서버원':
                     palette = {color for _, color in base.getcolors(maxcolors=1024)}
                     self.assertIn(ImageColor.getrgb(COLORS[category]), palette)
