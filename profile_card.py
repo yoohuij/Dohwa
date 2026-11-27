@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageChops
 from activity import format_activity_time
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
-SIZE = (1500, 900)
+SIZE = (1460, 850)
+PHOTO_POSITION = (55, 31)
+PHOTO_SIZE = (630, 788)
 CATEGORIES = ('서버장','총관리자','단속팀장','단속팀','홍보팀장','홍보팀',
               '활동팀장','활동팀','뉴관팀장','뉴관팀')
 COLORS = {
@@ -103,15 +105,17 @@ def draw_fit(draw, text, box, size, color, align='left'):
     draw.text((x,(top+bottom)/2),text,font=chosen,fill=color,anchor='lm')
 
 
-def render_card(avatar, nickname, server_name, category, seconds, available_hours, permit, *, usable_seconds):
+def render_card(avatar, nickname, server_name, category, seconds, available_hours, *, usable_seconds):
     canvas = background(category).copy()
     dark = category not in ('서버원','활동팀','뉴관팀')
     ink = '#f3f6ff' if dark else '#10264c'
     with Image.open(io.BytesIO(avatar)) as source:
-        photo = ImageOps.fit(source.convert('RGB'),(650,650),method=Image.Resampling.LANCZOS)
-    canvas.paste(photo,(55,125))
+        photo = ImageOps.fit(source.convert('RGB'),PHOTO_SIZE,method=Image.Resampling.LANCZOS)
+    canvas.paste(photo,PHOTO_POSITION)
     draw = ImageDraw.Draw(canvas)
-    draw.rectangle((54,124,705,775),outline='#ecf4ff',width=2)
+    photo_x, photo_y = PHOTO_POSITION
+    photo_width, photo_height = PHOTO_SIZE
+    draw.rectangle((photo_x-1,photo_y-1,photo_x+photo_width,photo_y+photo_height),outline='#ecf4ff',width=2)
     draw_fit(draw,nickname,(760,135,1390,200),44,ink,'center')
     draw.line((760,230,1390,230),fill=ink,width=2)
     total = format_activity_time(seconds)
@@ -119,11 +123,8 @@ def render_card(avatar, nickname, server_name, category, seconds, available_hour
     draw_fit(draw,f'활동시간 : {total} | 사용 가능 {usable}',(780,300,1390,365),36,ink)
     draw_fit(draw,f'외활 가능 시간 : {max(0,int(available_hours))}시간',(780,420,1390,485),36,ink)
     draw_fit(draw,f'직책 : {category}',(780,535,1390,600),36,ink)
-    draw_fit(draw,'외활권 :',(780,650,925,715),36,ink)
-    draw.rectangle((940,656,1360,711),fill='#079b35' if permit else '#d93742',
-                   outline='#f4f6fa',width=2)
-    draw.line((1085,780,1425,780),fill=ink,width=2)
-    draw_fit(draw,server_name,(1085,790,1425,840),27,ink,'center')
+    draw.line((1085,648,1425,648),fill=ink,width=2)
+    draw_fit(draw,server_name,(1085,658,1425,708),27,ink,'center')
     output = io.BytesIO()
     canvas.save(output,format='PNG',optimize=True)
     return output.getvalue()
@@ -149,11 +150,10 @@ def register(bot):
             db = bot.profile_store
             category = db.category(interaction.guild_id,member.roles)
             balance = bot.away.store.balance(interaction.guild_id,member.id)
-            permit = db.permit(interaction.guild_id,member.id)
             avatar = await member.display_avatar.with_static_format('png').with_size(1024).read()
             async with render_lock:
                 card = await asyncio.to_thread(render_card,avatar,member.display_name,
-                    interaction.guild.name,category,balance.activity_seconds,balance.available_hours,permit,
+                    interaction.guild.name,category,balance.activity_seconds,balance.available_hours,
                     usable_seconds=balance.usable_seconds)
             await interaction.followup.send(file=discord.File(io.BytesIO(card),filename=f'profile-{member.id}.png'),
                 allowed_mentions=discord.AllowedMentions.none())

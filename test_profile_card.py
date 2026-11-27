@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace as N
 
 from PIL import Image
-from profile_card import ProfileStore, render_card, target_for, COLORS
+from profile_card import ProfileStore, background, render_card, target_for, COLORS
 
 
 @dataclass(order=True)
@@ -53,14 +53,15 @@ class ProfileTests(unittest.TestCase):
         Image.new('RGB',(100,200),'#ff00ff').save(avatar,'PNG')
         for category in COLORS:
             card = render_card(avatar.getvalue(),'아주 긴 이름'*12,'서버 이름'*12,
-                               category,0,0,False,usable_seconds=0)
+                               category,0,0,usable_seconds=0)
             with Image.open(io.BytesIO(card)) as image:
-                self.assertEqual(image.size,(1500,900))
+                self.assertEqual(image.size,(1460,850))
                 self.assertEqual(image.getpixel((100,200)),(255,0,255))
-                self.assertEqual(image.getpixel((1000,680)),(217,55,66))
-        card = render_card(avatar.getvalue(),'유저','서버','서버장',55800,2,True,usable_seconds=37800)
-        with Image.open(io.BytesIO(card)) as image:
-            self.assertEqual(image.getpixel((1000,680)),(7,155,53))
+                self.assertEqual(image.getpixel((100,31)),(236,244,255))
+                self.assertEqual(image.getpixel((100,32)),(255,0,255))
+                self.assertEqual(image.getpixel((100,819)),(236,244,255))
+                self.assertEqual(image.getpixel((1000,680)),background(category).getpixel((1000,680)))
+                self.assertNotEqual(image.getpixel((1085,648)),background(category).getpixel((1085,648)))
 
 
 if __name__ == '__main__':
