@@ -55,13 +55,14 @@ class ProfileTests(unittest.TestCase):
             card = render_card(avatar.getvalue(),'아주 긴 이름'*12,'서버 이름'*12,
                                category,0,0,usable_seconds=0)
             with Image.open(io.BytesIO(card)) as image:
-                self.assertEqual(image.size,(1460,850))
-                self.assertEqual(image.getpixel((100,200)),(255,0,255))
-                self.assertEqual(image.getpixel((100,31)),(236,244,255))
-                self.assertEqual(image.getpixel((100,32)),(255,0,255))
-                self.assertEqual(image.getpixel((100,819)),(236,244,255))
-                self.assertEqual(image.getpixel((1000,680)),background(category).getpixel((1000,680)))
-                self.assertNotEqual(image.getpixel((1085,648)),background(category).getpixel((1085,648)))
+                self.assertEqual(image.size,(1460,560))
+                self.assertEqual(image.getpixel((178,100)),(255,0,255))
+                self.assertEqual(image.getpixel((357,459)),(255,0,255))
+                self.assertEqual(image.getpixel((177,100)),(23,27,35))
+                base = background(category)
+                self.assertEqual(image.getpixel((532,165)),base.getpixel((532,165)))
+                self.assertEqual(image.getpixel((1370,165)),base.getpixel((1370,165)))
+                self.assertNotEqual(image.getpixel((950,165)),base.getpixel((950,165)))
 
 
 if __name__ == '__main__':

@@ -7,13 +7,13 @@ from pathlib import Path
 
 import discord
 from discord import app_commands
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageChops
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 from activity import format_activity_time
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
-SIZE = (1460, 850)
-PHOTO_POSITION = (55, 31)
-PHOTO_SIZE = (630, 788)
+SIZE = (1460, 560)
+PHOTO_FRAME = (74, 86, 462, 474)
+PHOTO_SIZE = (360, 360)
 CATEGORIES = ('서버장','총관리자','단속팀장','단속팀','홍보팀장','홍보팀',
               '활동팀장','활동팀','뉴관팀장','뉴관팀')
 COLORS = {
@@ -77,14 +77,18 @@ class ProfileStore:
 @lru_cache(maxsize=12)
 def background(category):
     with Image.open(ASSETS / 'profile_background.jpg') as source:
-        base = ImageOps.fit(source.convert('RGB'),SIZE,method=Image.Resampling.LANCZOS)
-    if category == '서버원':
-        return base
-    # Derive white wisps from the approved background, retaining identical geometry.
-    r,g,b = base.split()
-    smoke = ImageChops.darker(ImageChops.darker(r,g),b)
-    smoke = smoke.point([round(255 * max(0,min(1,(v-70)/185))**2.4) for v in range(256)])
-    return ImageOps.colorize(smoke, COLORS.get(category,COLORS['서버원']), '#ffffff')
+        smoke = ImageOps.fit(source.convert('L'), SIZE, method=Image.Resampling.LANCZOS)
+    color = COLORS.get(category, COLORS['서버원'])
+    texture = ImageOps.colorize(smoke, '#101319', '#363d49')
+    return Image.blend(texture, Image.new('RGB', SIZE, color), 0.16)
+
+
+def draw_faded_line(canvas, left, right, y, color):
+    width = right - left + 1
+    fade = width // 5
+    mask = Image.new('L', (width, 1))
+    mask.putdata([round(220 * min(1, x / fade, (width - 1 - x) / fade)) for x in range(width)])
+    canvas.paste(color, (left, y, right + 1, y + 2), mask.resize((width, 2)))
 
 
 def font(size):
@@ -107,24 +111,26 @@ def draw_fit(draw, text, box, size, color, align='left'):
 
 def render_card(avatar, nickname, server_name, category, seconds, available_hours, *, usable_seconds):
     canvas = background(category).copy()
-    dark = category not in ('서버원','활동팀','뉴관팀')
-    ink = '#f3f6ff' if dark else '#10264c'
-    with Image.open(io.BytesIO(avatar)) as source:
-        photo = ImageOps.fit(source.convert('RGB'),PHOTO_SIZE,method=Image.Resampling.LANCZOS)
-    canvas.paste(photo,PHOTO_POSITION)
+    base_color = ImageColor.getrgb(COLORS.get(category, COLORS['서버원']))
+    accent = tuple(round(channel * 0.62 + 255 * 0.38) for channel in base_color)
+    ink = '#f3f6ff'
     draw = ImageDraw.Draw(canvas)
-    photo_x, photo_y = PHOTO_POSITION
-    photo_width, photo_height = PHOTO_SIZE
-    draw.rectangle((photo_x-1,photo_y-1,photo_x+photo_width,photo_y+photo_height),outline='#ecf4ff',width=2)
-    draw_fit(draw,nickname,(760,135,1390,200),44,ink,'center')
-    draw.line((760,230,1390,230),fill=ink,width=2)
+    draw.rounded_rectangle(PHOTO_FRAME, radius=26, fill='#171b23', outline=accent, width=4)
+    with Image.open(io.BytesIO(avatar)) as source:
+        photo = ImageOps.contain(source.convert('RGBA'), PHOTO_SIZE, method=Image.Resampling.LANCZOS)
+    left, top, right, bottom = PHOTO_FRAME
+    position = ((left + right - photo.width + 1) // 2, (top + bottom - photo.height + 1) // 2)
+    canvas.paste(photo, position, photo.getchannel('A'))
+
+    draw_fit(draw, nickname, (532,66,1370,143), 62, ink)
+    draw_faded_line(canvas, 532, 1370, 165, accent)
     total = format_activity_time(seconds)
     usable = format_activity_time(usable_seconds)
-    draw_fit(draw,f'활동시간 : {total} | 사용 가능 {usable}',(780,300,1390,365),36,ink)
-    draw_fit(draw,f'외활 가능 시간 : {max(0,int(available_hours))}시간',(780,420,1390,485),36,ink)
-    draw_fit(draw,f'직책 : {category}',(780,535,1390,600),36,ink)
-    draw.line((1085,648,1425,648),fill=ink,width=2)
-    draw_fit(draw,server_name,(1085,658,1425,708),27,ink,'center')
+    draw_fit(draw, f'활동시간 : {total} | 사용 가능 {usable}', (532,204,1370,257), 37, ink)
+    draw_fit(draw, f'외활 가능 시간 : {max(0,int(available_hours))}시간', (532,284,1370,337), 37, ink)
+    draw_fit(draw, f'직책 : {category}', (532,364,1370,417), 37, accent)
+    draw_faded_line(canvas, 1085, 1425, 447, accent)
+    draw_fit(draw, server_name, (1085,459,1425,507), 29, ink, 'center')
     output = io.BytesIO()
     canvas.save(output,format='PNG',optimize=True)
     return output.getvalue()
