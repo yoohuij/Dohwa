@@ -208,13 +208,13 @@ class AwayStore:
                              now if approve else None,now+row['hours']*3600 if approve else None,credits,request_id))
         return self.get(request_id)
 
-    def remaining_seconds(self, guild_id, user_id, now):
-        row = self.db.execute(
-            """SELECT ends FROM away_requests
-               WHERE guild_id=? AND user_id=? AND status='active' AND ends>?""",
-            (guild_id, user_id, now),
-        ).fetchone()
-        return row[0] - now if row else 0
+    def latest_request(self, guild_id, user_id):
+        rows = self.rows(
+            """SELECT id, hours, status, ends FROM away_requests
+               WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 1""",
+            (guild_id, user_id),
+        )
+        return rows[0] if rows else None
 
     def expire(self, now):
         with self.db:
@@ -431,35 +431,32 @@ def register(bot):
     async def request(interaction: discord.Interaction, 외활시간: app_commands.Range[int,1,8760]):
         await bot.away.request(interaction,외활시간)
 
-    @bot.tree.command(name='외활시간측정', description='유저의 외활 신청 가능 여부와 시간을 확인합니다.')
-    @app_commands.guild_only()
-    @app_commands.describe(유저='외활 가능 시간을 확인할 서버원')
-    async def measure(interaction: discord.Interaction, 유저: discord.Member):
-        bot.activity_tracker.reconcile()
-        balance = bot.away.store.balance(interaction.guild_id, 유저.id)
-        eligible = balance.available_hours > 0
-        embed = discord.Embed(
-            title='외활 가능' if eligible else '외활 불가',
-            colour=0x2ECC71 if eligible else 0xE74C3C,
-        )
-        embed.add_field(name='유저', value=유저.mention, inline=False)
-        duration = format_activity_time(balance.available_seconds) if eligible else '0시간'
-        embed.add_field(name='외활 가능 시간', value=duration, inline=False)
-        await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.tree.command(name='외활확인', description='현재 승인된 외활의 남은 시간과 외활권 보유 여부를 확인합니다.')
+    @bot.tree.command(name='외활확인', description='최근 외활 신청 시간, 현재 상태와 외활권 보유 여부를 확인합니다.')
     @app_commands.guild_only()
     @app_commands.describe(유저='확인할 서버원. 생략하면 본인을 확인합니다.')
     async def check_status(interaction: discord.Interaction, 유저: discord.Member | None = None):
         member = 유저 if 유저 is not None else interaction.user
-        remaining = bot.away.store.remaining_seconds(interaction.guild_id, member.id, time.time())
-        approved = remaining > 0
+        request = bot.away.store.latest_request(interaction.guild_id, member.id)
+        approved = False
+        requested = '신청 내역 없음'
+        state = '신청 내역 없음'
+        if request is not None:
+            requested_at = discord.utils.snowflake_time(request['id'])
+            requested = f"{request['hours']}시간 · {discord.utils.format_dt(requested_at, 'F')}"
+            status = request['status']
+            if status == 'active':
+                remaining = request['ends'] - time.time()
+                approved = remaining > 0
+                state = f'진행 중 · {format_activity_time(remaining)} 남음' if approved else '외활 종료'
+            else:
+                state = {'pending': '승인 대기', 'rejected': '신청 거절', 'ended': '외활 종료'}[status]
         permit = bot.profile_store.permit(interaction.guild_id, member.id)
         embed = discord.Embed(colour=0x2ECC71 if approved else 0xE74C3C)
         embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
-        embed.add_field(name='외활가능여부', value='O' if approved else 'X', inline=False)
-        embed.add_field(name='외활시간', value=format_activity_time(remaining), inline=False)
-        embed.add_field(name='외활권 여부', value='O' if permit else 'X', inline=False)
+        embed.add_field(name='외활여부', value='O' if approved else 'X', inline=False)
+        embed.add_field(name='외활신청시간', value=requested, inline=False)
+        embed.add_field(name='현재 상태', value=state, inline=False)
+        embed.add_field(name='외활권여부', value='O' if permit else 'X', inline=False)
         await interaction.response.send_message(
             embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
         )

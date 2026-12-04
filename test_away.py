@@ -1,7 +1,7 @@
 import sqlite3
 import unittest
 from types import SimpleNamespace as N
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 from away import AwayStore, AwayFeature, request_embed, START_TEXT, END_TEXT
 from bot import DohwaBot, bot as configured_bot
@@ -199,7 +199,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
         self.away.bot = self.bot
 
     async def test_command_access_for_each_registered_command(self):
-        public = {'정보', '외활요청', '외활시간측정'}
+        public = {'정보', '외활요청'}
         permits = {'외활권 부여', '외활권 회수', '외활확인'}
         for user_id, roles, allowed in [
             (5, (), None),
@@ -240,30 +240,6 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.away.manager(self.interaction(1, 6, (30,))))
         self.assertTrue(self.away.manager(self.interaction(1, 6, (31,))))
 
-    async def test_measure_command_reports_manual_away_adjustments_in_embed(self):
-        db = self.bot.profile_store.db
-        db.execute('CREATE TABLE activity_totals(guild_id INTEGER, user_id INTEGER, active_seconds REAL)')
-        db.execute('INSERT INTO activity_totals VALUES (1,2,9000)')
-        db.commit()
-        store = AwayStore(db)
-        member = N(id=2, mention='<@2>')
-        interaction = self.interaction(1, 5, ())
-        interaction.response.defer = AsyncMock()
-        interaction.followup = N(send=AsyncMock())
-        adjust = configured_bot.tree.get_command('외활시간추가감소')
-        measure = configured_bot.tree.get_command('외활시간측정')
-        with (
-            patch.object(configured_bot, 'away', N(store=store)),
-            patch.object(configured_bot, 'activity_tracker', N(reconcile=Mock())),
-        ):
-            for change, color, time in [(1, 0x2ECC71, '1시간 30분'), (-1, 0xE74C3C, '0시간')]:
-                await adjust.callback(interaction, 유저=member, 시간=change)
-                await measure.callback(interaction, 유저=member)
-                embed = interaction.response.send_message.await_args.kwargs['embed']
-                self.assertEqual(embed.colour.value, color)
-                self.assertEqual([(field.name, field.value) for field in embed.fields],
-                                 [('유저', '<@2>'), ('외활 가능 시간', time)])
-
     async def test_status_recalculates_approval_time_and_shows_permit_privately(self):
         db = self.bot.profile_store.db
         db.execute('CREATE TABLE activity_totals(guild_id INTEGER, user_id INTEGER, active_seconds REAL)')
@@ -271,12 +247,14 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         store = AwayStore(db)
         store.configure(1, 99)
-        store.request(1, 1, 2, 2)
+        request_id = (1760000000000 - 1420070400000) << 22
+        store.request(request_id, 1, 2, 2)
         profile = self.bot.profile_store
         profile.set_permit(1, 2, True)
         member = N(id=2, display_name='테스트 유저', display_avatar=N(url='https://example.com/avatar.png'))
         interaction = self.interaction(1, 5, ())
         command = configured_bot.tree.get_command('외활확인')
+        self.assertIsNone(configured_bot.tree.get_command('외활시간측정'))
         with (
             patch.object(configured_bot, 'away', N(store=store)),
             patch.object(configured_bot, 'profile_store', profile),
@@ -285,11 +263,13 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
             await command.callback(interaction, 유저=member)
             pending = interaction.response.send_message.await_args.kwargs['embed']
             self.assertEqual(pending.colour.value, 0xE74C3C)
-            store.decide(1, 5, True, 1000)
+            self.assertEqual(pending.fields[2].value, '승인 대기')
+            self.assertEqual(pending.fields[1].value, '2시간 · <t:1760000000:F>')
+            store.decide(request_id, 5, True, 1000)
             for now, color, values in [
-                (1000, 0x2ECC71, ('O', '2시간 0분', 'O')),
-                (2800, 0x2ECC71, ('O', '1시간 30분', 'O')),
-                (8200, 0xE74C3C, ('X', '0시간 0분', 'O')),
+                (1000, 0x2ECC71, ('O', '진행 중 · 2시간 0분 남음', 'O')),
+                (2800, 0x2ECC71, ('O', '진행 중 · 1시간 30분 남음', 'O')),
+                (8200, 0xE74C3C, ('X', '외활 종료', 'O')),
             ]:
                 clock.return_value = now
                 await command.callback(interaction, 유저=member)
@@ -300,7 +280,17 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(embed.author.icon_url, member.display_avatar.url)
                 self.assertEqual(embed.colour.value, color)
                 self.assertEqual([(field.name, field.value) for field in embed.fields],
-                                 list(zip(('외활가능여부', '외활시간', '외활권 여부'), values)))
+                                 [('외활여부', values[0]), ('외활신청시간', '2시간 · <t:1760000000:F>'),
+                                  ('현재 상태', values[1]), ('외활권여부', values[2])])
+
+            store.expire(8200)
+            store.request(request_id + (1000 << 22), 1, 2, 1)
+            store.decide(request_id + (1000 << 22), 5, False, 8300)
+            await command.callback(interaction, 유저=member)
+            rejected = interaction.response.send_message.await_args.kwargs['embed']
+            self.assertEqual(rejected.colour.value, 0xE74C3C)
+            self.assertEqual(rejected.fields[1].value, '1시간 · <t:1760000001:F>')
+            self.assertEqual(rejected.fields[2].value, '신청 거절')
 
     def interaction(self, guild_id, user_id, roles, command=None):
         return N(

@@ -25,7 +25,7 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return True
             await interaction.response.send_message("서버 관리 권한이 필요합니다.", ephemeral=True)
             return False
-        if command in ('외활요청', '외활시간측정', '정보') and interaction.guild_id is not None:
+        if command in ('외활요청', '정보') and interaction.guild_id is not None:
             return True
         if interaction.user.id == bot.owner_id or bot.has_role_category(interaction, '서버장'):
             return True
