@@ -200,7 +200,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_access_for_each_registered_command(self):
         public = {'정보', '외활요청', '외활시간측정'}
-        permits = {'외활권 부여', '외활권 회수'}
+        permits = {'외활권 부여', '외활권 회수', '외활확인'}
         for user_id, roles, allowed in [
             (5, (), None),
             (6, (40, 10), None),
@@ -263,6 +263,44 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(embed.colour.value, color)
                 self.assertEqual([(field.name, field.value) for field in embed.fields],
                                  [('유저', '<@2>'), ('외활 가능 시간', time)])
+
+    async def test_status_recalculates_approval_time_and_shows_permit_privately(self):
+        db = self.bot.profile_store.db
+        db.execute('CREATE TABLE activity_totals(guild_id INTEGER, user_id INTEGER, active_seconds REAL)')
+        db.execute('INSERT INTO activity_totals VALUES (1,2,54000)')
+        db.commit()
+        store = AwayStore(db)
+        store.configure(1, 99)
+        store.request(1, 1, 2, 2)
+        profile = self.bot.profile_store
+        profile.set_permit(1, 2, True)
+        member = N(id=2, display_name='테스트 유저', display_avatar=N(url='https://example.com/avatar.png'))
+        interaction = self.interaction(1, 5, ())
+        command = configured_bot.tree.get_command('외활확인')
+        with (
+            patch.object(configured_bot, 'away', N(store=store)),
+            patch.object(configured_bot, 'profile_store', profile),
+            patch('away.time.time', return_value=1000) as clock,
+        ):
+            await command.callback(interaction, 유저=member)
+            pending = interaction.response.send_message.await_args.kwargs['embed']
+            self.assertEqual(pending.colour.value, 0xE74C3C)
+            store.decide(1, 5, True, 1000)
+            for now, color, values in [
+                (1000, 0x2ECC71, ('O', '2시간 0분', 'O')),
+                (2800, 0x2ECC71, ('O', '1시간 30분', 'O')),
+                (8200, 0xE74C3C, ('X', '0시간 0분', 'O')),
+            ]:
+                clock.return_value = now
+                await command.callback(interaction, 유저=member)
+                response = interaction.response.send_message.await_args.kwargs
+                self.assertTrue(response['ephemeral'])
+                embed = response['embed']
+                self.assertEqual(embed.author.name, member.display_name)
+                self.assertEqual(embed.author.icon_url, member.display_avatar.url)
+                self.assertEqual(embed.colour.value, color)
+                self.assertEqual([(field.name, field.value) for field in embed.fields],
+                                 list(zip(('외활가능여부', '외활시간', '외활권 여부'), values)))
 
     def interaction(self, guild_id, user_id, roles, command=None):
         return N(

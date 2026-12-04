@@ -208,6 +208,14 @@ class AwayStore:
                              now if approve else None,now+row['hours']*3600 if approve else None,credits,request_id))
         return self.get(request_id)
 
+    def remaining_seconds(self, guild_id, user_id, now):
+        row = self.db.execute(
+            """SELECT ends FROM away_requests
+               WHERE guild_id=? AND user_id=? AND status='active' AND ends>?""",
+            (guild_id, user_id, now),
+        ).fetchone()
+        return row[0] - now if row else 0
+
     def expire(self, now):
         with self.db:
             self.db.execute("UPDATE away_requests SET status='ended',dirty=1 WHERE status='active' AND ends<=?",(now,))
@@ -438,6 +446,23 @@ def register(bot):
         duration = format_activity_time(balance.available_seconds) if eligible else '0시간'
         embed.add_field(name='외활 가능 시간', value=duration, inline=False)
         await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.tree.command(name='외활확인', description='현재 승인된 외활의 남은 시간과 외활권 보유 여부를 확인합니다.')
+    @app_commands.guild_only()
+    @app_commands.describe(유저='확인할 서버원. 생략하면 본인을 확인합니다.')
+    async def check_status(interaction: discord.Interaction, 유저: discord.Member | None = None):
+        member = 유저 if 유저 is not None else interaction.user
+        remaining = bot.away.store.remaining_seconds(interaction.guild_id, member.id, time.time())
+        approved = remaining > 0
+        permit = bot.profile_store.permit(interaction.guild_id, member.id)
+        embed = discord.Embed(colour=0x2ECC71 if approved else 0xE74C3C)
+        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+        embed.add_field(name='외활가능여부', value='O' if approved else 'X', inline=False)
+        embed.add_field(name='외활시간', value=format_activity_time(remaining), inline=False)
+        embed.add_field(name='외활권 여부', value='O' if permit else 'X', inline=False)
+        await interaction.response.send_message(
+            embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @bot.tree.command(name='외활요청방',description='서버장·도화 소유자: 외활 요청과 종료 알림을 보낼 방을 지정합니다.')
     @app_commands.guild_only()

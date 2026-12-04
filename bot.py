@@ -29,7 +29,7 @@ class DohwaCommandTree(app_commands.CommandTree):
             return True
         if interaction.user.id == bot.owner_id or bot.has_role_category(interaction, '서버장'):
             return True
-        if command in ('외활권 부여', '외활권 회수'):
+        if command in ('외활권 부여', '외활권 회수', '외활확인'):
             if bot.has_role_category(interaction, '총관리자'):
                 return True
             message = "서버장, 총관리자 또는 도화 소유자만 사용할 수 있습니다."
