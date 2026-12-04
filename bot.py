@@ -18,7 +18,16 @@ class DohwaCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction):
         bot = self.client
         command = interaction.command.qualified_name if interaction.command else None
+        if command in ("테스트시작", "테스트종료", "테스터"):
+            if interaction.guild_id is not None and interaction.user.id == bot.owner_id:
+                return True
+            await interaction.response.send_message("도화 소유자만 서버에서 사용할 수 있습니다.", ephemeral=True)
+            return False
         if command and command.startswith("마피아 ") and interaction.guild_id is not None:
+            if not await bot.mafia.command_check(interaction):
+                return False
+            if bot.mafia.test_admin(interaction):
+                return True
             if command in ("마피아 시간증가", "마피아 시간감축", "마피아 체크리스트", "마피아 불참", "마피아 중참"):
                 return True
             if interaction.permissions.manage_guild:
@@ -248,5 +257,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 

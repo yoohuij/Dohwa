@@ -13,6 +13,7 @@ ROLES: dict[str, Role] = {
     "police": Role(id="police", name="경찰"),
     "doctor": Role(id="doctor", name="의사"),
     "citizen": Role(id="citizen", name="시민"),
+    "tester": Role(id="tester", name="테스터"),
 }
 
 
@@ -139,6 +140,10 @@ def get_main_channel_id(guild_id: int) -> int | None:
             (guild_id,),
         ).fetchone()
     return row[0] if row else None
+
+
+async def mafia_admin_check(interaction):
+    return interaction.permissions.manage_guild or test_admin(load_night(interaction.guild_id), interaction.user.id)
 
 
 bot = None
@@ -521,16 +526,18 @@ def begin_night(guild_id, assignments, alive, names=None):
 
 
 def validate_action(state, user_id, kind, night_id=None):
+    if state and state.get("test_mode"):
+        require_test(state, user_id)
     if not state or state["phase"] != "night" or (night_id and state["id"] != night_id):
         raise ValueError("현재 밤의 선택 창이 아닙니다. 밤이 끝나면 변경할 수 없습니다.")
-    if state.get("deadline", float("inf")) - time.time() <= 0:
+    if not state.get("test_mode") and state.get("deadline", float("inf")) - time.time() <= 0:
         raise ValueError("밤 행동 시간이 끝났습니다.")
-    if user_id not in state["alive"] or state["assignments"].get(str(user_id)) != kind:
+    if user_id not in state["alive"] or (state["assignments"].get(str(user_id)) != kind and not test_admin(state, user_id)):
         raise ValueError("살아 있는 해당 직업 참가자만 사용할 수 있습니다.")
 
 
 def action_limit(state, kind):
-    rules = calculate_game_rules(len(state["assignments"]))
+    rules = rules_for_state(state)
     return {"mafia": rules.mafia_kills_per_night, "police": rules.police_team_investigations_per_night, "doctor": 1}[kind]
 
 
@@ -547,7 +554,7 @@ class ActionModal(discord.ui.Modal):
     def __init__(self, state, kind, user_id, page=0):
         super().__init__(title=ACTION_LABELS[kind], timeout=300)
         self.night_id, self.kind, self.owner_id = state["id"], kind, user_id
-        if kind == "police" and state.get("police_submitted"):
+        if kind == "police" and state.get("police_submitted") and not test_admin(state, user_id):
             raise ValueError("오늘 밤 조사는 이미 확정되었습니다.")
         if kind == "police" and len(state["alive"]) > 125:
             raise ValueError("경찰 조사 팝업은 현재 생존자 125명까지 지원합니다.")
@@ -584,7 +591,7 @@ class ActionModal(discord.ui.Modal):
                 if len(chosen) > action_limit(state, self.kind):
                     raise ValueError("선택 가능한 인원을 초과했습니다.")
                 if self.kind == "police":
-                    if state.get("police_submitted"):
+                    if state.get("police_submitted") and not test_admin(state, self.owner_id):
                         raise ValueError("오늘 밤 조사는 이미 확정되었습니다.")
                     if not chosen:
                         raise ValueError("조사 대상을 선택해 주세요.")
@@ -854,9 +861,11 @@ async def send_event(channel, kind, target="", **kwargs):
 
 
 def validate_vote(state, voter, vote_id=None):
+    if state and state.get("test_mode"):
+        require_test(state, voter)
     if not state or state["phase"] != "voting" or (vote_id and vote_id != state["vote_id"]):
         raise ValueError("현재 진행 중인 투표가 아닙니다.")
-    if state.get("deadline", float("inf")) - time.time() <= 0:
+    if not state.get("test_mode") and state.get("deadline", float("inf")) - time.time() <= 0:
         raise ValueError("투표 시간이 끝났습니다.")
     if voter not in state["alive"]:
         raise ValueError("생존 참가자만 투표할 수 있습니다.")
@@ -973,6 +982,10 @@ async def host_phase_action(interaction, action):
     await interaction.response.defer(ephemeral=True)
     try:
         await action(interaction.guild_id)
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            if state and state.get("test_mode"):
+                await refresh_test_panel(interaction.guild, state)
         await interaction.followup.send("처리했습니다.", ephemeral=True)
     except (ValueError, discord.HTTPException) as error:
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "처리하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
@@ -981,7 +994,7 @@ async def host_phase_action(interaction, action):
 @mafia_commands.command(name="투표종료", description="투표를 집계하고 최후의 반론을 시작합니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.check(mafia_admin_check)
 async def close_vote(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_vote)
 
@@ -989,7 +1002,7 @@ async def close_vote(interaction: discord.Interaction):
 @mafia_commands.command(name="반론종료", description="최후의 반론을 끝내고 채팅 권한을 복구합니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.check(mafia_admin_check)
 async def close_defense(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_defense)
 
@@ -1025,7 +1038,9 @@ class ExecutionVoteView(discord.ui.View):
                 state = load_night(interaction.guild_id)
                 if not state or state["phase"] != "execution_vote":
                     raise ValueError("처형 찬반 투표 시간이 아닙니다.")
-                if state.get("deadline", float("inf")) - time.time() <= 0:
+                if state.get("test_mode"):
+                    require_test(state, interaction.user.id)
+                if not state.get("test_mode") and state.get("deadline", float("inf")) - time.time() <= 0:
                     raise ValueError("찬반 투표 시간이 끝났습니다.")
                 if interaction.channel_id != get_main_channel_id(interaction.guild_id) or interaction.message.id != state["execution_message_id"]:
                     raise ValueError("현재 진행 중인 찬반 투표를 사용해 주세요.")
@@ -1052,7 +1067,7 @@ class ExecutionVoteView(discord.ui.View):
 @mafia_commands.command(name="처형투표종료", description="찬반 투표를 집계하고 밤으로 넘어갑니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.check(mafia_admin_check)
 async def close_execution_vote(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_execution_vote)
 
@@ -1067,6 +1082,8 @@ RESULT_SECONDS = 10
 
 
 def winner_of(state):
+    if state.get("test_mode"):
+        return None
     mafia = sum(state["assignments"].get(str(uid)) == "mafia" for uid in state["alive"])
     citizens = len(state["alive"]) - mafia
     if mafia == 0:
@@ -1098,6 +1115,9 @@ async def game_channels(guild):
 
 
 async def set_game_access(guild, state):
+    if state.get("test_mode"):
+        await set_test_access(guild, state)
+        return
     rooms = await game_channels(guild)
     members = {}
     ghosts = {}
@@ -1286,7 +1306,7 @@ async def finish_night(guild_id):
         if not state or state["phase"] not in ("night", "dawn"):
             return
         if state["phase"] == "night":
-            actions = NightActions(calculate_game_rules(len(state["assignments"])),
+            actions = NightActions(rules_for_state(state),
                 {int(k): v for k, v in state["assignments"].items()}, set(state["alive"]), set(state["mafia"]),
                 {int(k): v for k, v in state["doctors"].items()})
             result = actions.resolve()
@@ -1437,6 +1457,14 @@ async def tick_game(guild_id):
         return
     state = load_night(guild_id)
     if not state:
+        return
+    if state.get("test_mode"):
+        if state.get("test_access_pending") and not state.get("test_ending"):
+            async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+                state = load_night(guild_id)
+                if state and state.get("test_mode") and not state.get("test_ending"):
+                    channel = await main_room(guild_id)
+                    await set_test_access(channel.guild, state)
         return
     if state.get("ghost_access_pending") and state["phase"] not in INACTIVE_PHASES:
         async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
@@ -1637,7 +1665,7 @@ def game_stop_requested(guild_id, value=None):
 @mafia_commands.command(name="조사결과띄우기", description="가장 최근에 확정된 조사 결과를 경찰방에 다시 띄웁니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.check(mafia_admin_check)
 async def repost_investigation(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
@@ -1665,10 +1693,16 @@ async def repost_investigation(interaction: discord.Interaction):
 @mafia_commands.command(name="강제종료", description="게임을 즉시 중단하고 게임방을 대기 상태로 초기화합니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.check(mafia_admin_check)
 async def force_end_game(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     guild_id = interaction.guild_id
+    if (load_night(guild_id) or {}).get("test_mode"):
+        if interaction.user.id != bot.owner_id:
+            await interaction.followup.send("임시 테스트는 도화 소유자만 종료할 수 있습니다.", ephemeral=True)
+            return
+        await stop_test_response(interaction)
+        return
     try:
         game_stop_requested(guild_id, True)
         task = getattr(bot, "game_tasks", {}).get(guild_id)
@@ -1831,6 +1865,21 @@ async def change_spectator_choice(interaction, enabled):
     guild_id = interaction.guild_id
     try:
         async with lobby_locks.setdefault(guild_id, asyncio.Lock()):
+            test_state = load_night(guild_id)
+            if test_state and test_state.get("test_mode"):
+                require_test(test_state, interaction.user.id)
+                uid = interaction.user.id
+                if enabled:
+                    mark_ghost(test_state, uid, "테스트 불참")
+                else:
+                    if uid not in test_state["alive"]:
+                        test_state["alive"].append(uid)
+                    test_state["ghosts"].pop(str(uid), None)
+                test_state["test_access_pending"] = True
+                save_night(guild_id, test_state)
+                await set_test_access(interaction.guild, test_state)
+                await interaction.followup.send("이번 테스트의 참가 상태를 변경했습니다. 영구 불참 설정과 실제 닉네임은 바꾸지 않습니다.", ephemeral=True)
+                return
             save_spectator_choice(interaction.user, enabled)
             state = load_night(guild_id)
             nickname_ok = await sync_spectator_nickname(interaction.user)
@@ -1881,6 +1930,11 @@ async def on_voice_state_update(member, before, after):
     if before_id == after_id and (before.mute == after.mute or after.mute):
         return
     snapshot = load_night(member.guild.id)
+    if snapshot and snapshot.get("test_mode"):
+        if member.id in snapshot.get("test_members", []):
+            async with lobby_locks.setdefault(member.guild.id, asyncio.Lock()):
+                await sync_member_voice(member, load_night(member.guild.id))
+        return
     game_id = snapshot.get("game_id") if snapshot else None
     try:
         async with lobby_locks.setdefault(member.guild.id, asyncio.Lock()):
@@ -1946,11 +2000,13 @@ async def sync_member_voice(member, state):
     voice_id = load_room_ids(member.guild.id).get("voice")
     if not member.voice or not member.voice.channel:
         return
+    if state and state.get("test_mode") and member.id not in state.get("test_members", []):
+        return
     active = state and state["phase"] not in INACTIVE_PHASES and not game_stop_requested(member.guild.id)
     muted = False
     if active and member.voice.channel.id == voice_id and not member.bot:
         phase = state["phase"]
-        muted = member.id not in state.get("alive", []) or opted_out(member.guild.id, member.id)
+        muted = member.id not in state.get("alive", []) or (not state.get("test_mode") and opted_out(member.guild.id, member.id))
         muted = muted or phase in ("starting", "night_preparing", "night", "dawn", "defense_preparing", "execution_preparing")
         muted = muted or (phase == "defense" and member.id != state.get("speaker_id"))
     await set_owned_mute(member, muted)
@@ -2005,7 +2061,7 @@ class MafiaFeature:
 
     async def setup(self):
         initialize_lobbies()
-        for view in (StartGameView(), MyRoleView(), ExecutionVoteView(), LiveVoteView(), RecruitmentView(), InvestigationResultView()):
+        for view in (StartGameView(), MyRoleView(), ExecutionVoteView(), LiveVoteView(), RecruitmentView(), InvestigationResultView(), TestControlView()):
             self.client.add_view(view)
         for kind in ("mafia", "police", "doctor"):
             self.client.add_view(RoleActionView(kind))
@@ -2030,7 +2086,20 @@ class MafiaFeature:
 
     def protects_channel(self, guild_id, channel_id):
         rooms = load_room_ids(guild_id)
-        return channel_id in {rooms.get(kind) for kind in ("main", "mafia", "police", "doctor", "ghost")}
+        kinds = ("main", "mafia", "police", "doctor", "ghost")
+        if (load_night(guild_id) or {}).get("test_mode"):
+            kinds += ("category", "voice")
+        return channel_id in {rooms.get(kind) for kind in kinds}
+
+    def test_admin(self, interaction):
+        return test_admin(load_night(interaction.guild_id), interaction.user.id) if interaction.guild_id else False
+
+    async def command_check(self, interaction):
+        state = load_night(interaction.guild_id) if interaction.guild_id else None
+        if state and state.get("test_mode") and interaction.user.id not in state.get("test_members", []):
+            await interaction.response.send_message("임시 테스트 중입니다. 등록된 테스터만 사용할 수 있습니다.", ephemeral=True)
+            return False
+        return True
 
 
 def register(client):
@@ -2040,4 +2109,352 @@ def register(client):
     bot = client
     if client.tree.get_command("마피아") is None:
         client.tree.add_command(mafia_commands)
+    for command in (manage_testers, start_test, stop_test):
+        existing = client.tree.get_command(command.name)
+        if existing is not None and existing is not command:
+            raise RuntimeError(f"명령어 이름 충돌: /{command.name}")
+        if existing is None:
+            client.tree.add_command(command)
     return MafiaFeature(client)
+
+
+
+def test_admin(state, user_id):
+    return bool(state and state.get("test_mode") and not state.get("test_ending") and user_id in state.get("test_members", []) and state.get("assignments", {}).get(str(user_id)) == "tester")
+
+
+def rules_for_state(state):
+    count = len(state["assignments"])
+    return calculate_game_rules(max(MIN_PLAYERS, count) if state.get("test_mode") else count)
+
+
+def tester_ids(guild_id, user_id=None, add=None):
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS mafia_testers (guild_id INTEGER, user_id INTEGER, PRIMARY KEY(guild_id,user_id))")
+        if user_id is not None:
+            if add:
+                connection.execute("INSERT OR IGNORE INTO mafia_testers VALUES (?,?)", (guild_id,user_id))
+            else:
+                connection.execute("DELETE FROM mafia_testers WHERE guild_id=? AND user_id=?", (guild_id,user_id))
+        return {row[0] for row in connection.execute("SELECT user_id FROM mafia_testers WHERE guild_id=?", (guild_id,))}
+
+
+def require_test(state, user_id, session=None, control=False):
+    if not state or not state.get("test_mode") or state.get("test_ending") or (session and state.get("game_id") != session):
+        raise ValueError("현재 임시 테스트의 패널을 사용해 주세요.")
+    if user_id not in state.get("test_members", []):
+        raise ValueError("등록된 테스터만 사용할 수 있습니다.")
+    if control and user_id != bot.owner_id and not test_admin(state,user_id):
+        raise ValueError("도화 소유자 또는 테스터 역할만 시점을 변경할 수 있습니다.")
+
+
+async def test_channels(guild):
+    rooms = await game_channels(guild)
+    saved = load_room_ids(guild.id)
+    for kind in ("category", "voice"):
+        if saved.get(kind) is None:
+            raise ValueError("먼저 /마피아 세팅으로 게임방과 음성방을 지정해 주세요.")
+        channel = guild.get_channel(saved.get(kind)) or await guild.fetch_channel(saved[kind])
+        rooms[kind] = channel
+    return rooms
+
+
+def snapshot_overwrites(rooms):
+    return {str(room.id): [{"id": target.id, "role": isinstance(target, discord.Role),
+        "allow": overwrite.pair()[0].value, "deny": overwrite.pair()[1].value}
+        for target, overwrite in room.overwrites.items()] for room in rooms.values()}
+
+
+async def set_test_access(guild, state):
+    rooms = await test_channels(guild)
+    members = {}
+    for uid in state["test_members"]:
+        try:
+            members[uid] = guild.get_member(uid) or await guild.fetch_member(uid)
+        except discord.NotFound:
+            continue
+    for kind, room in rooms.items():
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False, connect=False if kind == "voice" else None),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                connect=True, mute_members=True, manage_messages=True, embed_links=True, attach_files=True),
+        }
+        for uid, member in members.items():
+            role = state["assignments"].get(str(uid), "tester")
+            alive = uid in state["alive"]
+            visible = kind in ("main", "category", "voice") or role == "tester" or (alive and kind == role) or (not alive and kind == "ghost")
+            talk = visible and (kind != "main" or role == "tester" or (alive and (state["phase"] in ("meeting", "voting", "execution_vote") or (state["phase"] == "defense" and uid == state.get("speaker_id")))))
+            overwrites[member] = discord.PermissionOverwrite(view_channel=visible, read_message_history=visible,
+                send_messages=talk, connect=visible if kind == "voice" else None,
+                create_public_threads=False, create_private_threads=False, send_messages_in_threads=False)
+        await room.edit(overwrites=overwrites, reason="마피아 임시 테스트 전용 접근")
+    await sync_game_voice(guild, state)
+    state["test_access_pending"] = False
+    save_night(guild.id, state)
+
+
+async def refresh_test_panel(guild, state):
+    channel = await main_room(guild.id)
+    names = {"meeting":"아침", "night":"밤", "voting":"투표", "defense":"최후의 발언", "execution_vote":"찬반 투표"}
+    embed = discord.Embed(title="임시테스트중", description=f"현재 시점: **{names.get(state['phase'], state['phase'])}**\n참가자: {len(state['test_members'])}명 · 자동 진행과 승리 판정 중지", color=0xF1C40F)
+    embed.set_footer(text="역할에서 테스터를 선택하면 모든 게임방과 테스트 기능을 사용할 수 있습니다.")
+    message_id = state.get("test_panel_id")
+    if not message_id:
+        lobby = load_lobby(guild.id)
+        message_id = lobby[1] if lobby else None
+    try:
+        message = await channel.fetch_message(message_id) if message_id else None
+    except discord.NotFound:
+        message = None
+    if message:
+        if message.embeds and message.embeds[0].image.url:
+            embed.set_image(url=message.embeds[0].image.url)
+        await message.edit(embed=embed, view=TestControlView())
+    else:
+        message = await channel.send(embed=embed, view=TestControlView())
+    state["test_panel_id"] = message.id
+    save_night(guild.id,state)
+
+
+async def owner_only(interaction):
+    if interaction.guild_id is not None and interaction.user.id == bot.owner_id:
+        return True
+    await interaction.response.send_message("도화 소유자만 서버에서 사용할 수 있습니다.", ephemeral=True)
+    return False
+
+
+@app_commands.command(name="테스트시작", description="소유자 전용: 인원 제한 없이 마피아 임시 테스트를 시작합니다.")
+@app_commands.guild_only()
+async def start_test(interaction: discord.Interaction):
+    if not await owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            current = load_night(interaction.guild_id)
+            if current and (current.get("test_mode") or current["phase"] not in ("idle", "ended")):
+                raise ValueError("진행 중인 게임 또는 테스트를 먼저 종료해 주세요.")
+            if game_stop_requested(interaction.guild_id):
+                raise ValueError("중단된 게임의 정리를 먼저 완료해 주세요.")
+            rooms = await test_channels(interaction.guild)
+            members = {interaction.user.id:interaction.user}
+            for uid in tester_ids(interaction.guild_id):
+                try:
+                    member = interaction.guild.get_member(uid) or await interaction.guild.fetch_member(uid)
+                    if not member.bot:
+                        members[uid] = member
+                except discord.NotFound:
+                    continue
+            state = {"test_mode":True, "test_members":list(members), "test_access_pending":True,
+                "test_overwrites":snapshot_overwrites(rooms), "phase":"meeting", "game_id":uuid4().hex,
+                "id":uuid4().hex, "assignments":{str(uid):"tester" for uid in members}, "alive":list(members),
+                "names":{str(uid):m.display_name for uid,m in members.items()}, "ghosts":{}, "mafia":[], "police":[], "doctors":{},
+                "votes":{}, "execution_votes":{}, "meeting_deadline":time.time()+MEETING_SECONDS}
+            save_night(interaction.guild_id,state)
+            await set_test_access(interaction.guild,state)
+            await refresh_test_panel(interaction.guild,state)
+        await interaction.followup.send("임시 테스트를 시작했습니다. 메인 패널에서 시점과 역할을 선택하세요. 종료: /테스트종료", ephemeral=True)
+    except (ValueError, discord.HTTPException, sqlite3.Error, OSError) as error:
+        await interaction.followup.send(str(error) if isinstance(error,ValueError) else "테스트 준비에 실패했습니다. 봇 권한을 확인하세요. 저장된 테스트는 /테스트종료로 정리할 수 있습니다.", ephemeral=True)
+
+
+async def stop_test_locked(guild, state):
+    state["test_ending"] = True
+    save_night(guild.id,state)
+    channels = {c.id:c for c in await guild.fetch_channels()}
+    saved = load_room_ids(guild.id)
+    for kind in ("main","mafia","police","doctor","ghost"):
+        room = channels.get(saved.get(kind))
+        if room:
+            await room.purge(limit=None, reason="마피아 임시 테스트 종료")
+            if kind == "main":
+                await post_waiting(room)
+            elif kind == "ghost":
+                await post_ghost_intro(room)
+            else:
+                await update_role_room_embed(room,kind)
+    await restore_ghost_mutes(guild)
+    for cid, entries in state["test_overwrites"].items():
+        room = channels.get(int(cid))
+        if room is None:
+            continue
+        overwrites = {}
+        for entry in entries:
+            target = guild.get_role(entry["id"]) if entry["role"] else guild.get_member(entry["id"])
+            if target is None and not entry["role"]:
+                try:
+                    target = await guild.fetch_member(entry["id"])
+                except discord.NotFound:
+                    continue
+            if target is not None:
+                overwrites[target] = discord.PermissionOverwrite.from_pair(discord.Permissions(entry["allow"]),discord.Permissions(entry["deny"]))
+        await room.edit(overwrites=overwrites,reason="임시 테스트 전 채널 권한 복원")
+    clear_checklists(guild.id)
+    with closing(report_connection()) as connection, connection:
+        connection.execute("DELETE FROM investigation_reports WHERE guild_id=?", (guild.id,))
+    save_night(guild.id,{"phase":"idle"})
+
+
+async def stop_test_response(interaction):
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id,asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            if not state or not state.get("test_mode"):
+                raise ValueError("진행 중인 임시 테스트가 없습니다.")
+            await stop_test_locked(interaction.guild,state)
+        await interaction.followup.send("테스트를 종료하고 대화·음소거·채널 권한을 정리했습니다.",ephemeral=True)
+    except (ValueError, discord.HTTPException, sqlite3.Error, OSError) as error:
+        await interaction.followup.send(str(error) if isinstance(error,ValueError) else "정리를 완료하지 못했습니다. 권한을 확인한 뒤 /테스트종료를 다시 실행하세요.",ephemeral=True)
+
+
+@app_commands.command(name="테스트종료", description="소유자 전용: 임시 테스트를 끝내고 원래 채널 권한을 복원합니다.")
+@app_commands.guild_only()
+async def stop_test(interaction: discord.Interaction):
+    if not await owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    await stop_test_response(interaction)
+
+
+@app_commands.command(name="테스터", description="소유자 전용: 마피아 테스터를 추가·삭제하거나 조회합니다.")
+@app_commands.guild_only()
+@app_commands.choices(동작=[app_commands.Choice(name=n,value=n) for n in ("추가","삭제","목록")])
+async def manage_testers(interaction: discord.Interaction, 동작:str, 유저:discord.Member=None):
+    if not await owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id,asyncio.Lock()):
+            if 동작 not in ("추가","삭제","목록"):
+                raise ValueError("추가·삭제·목록 중 하나를 선택하세요.")
+            if 동작 != "목록" and (유저 is None or 유저.bot):
+                raise ValueError("테스터로 지정할 사용자를 선택하세요. 봇은 지정할 수 없습니다.")
+            if 동작 == "삭제" and 유저.id == bot.owner_id:
+                raise ValueError("소유자는 테스트에서 제외할 수 없습니다.")
+            ids = tester_ids(interaction.guild_id, 유저.id if 동작 != "목록" else None, 동작 == "추가")
+            state = load_night(interaction.guild_id)
+            if state and state.get("test_mode") and not state.get("test_ending") and 동작 != "목록":
+                uid = 유저.id
+                if 동작 == "추가":
+                    if uid not in state["test_members"]:
+                        state["test_members"].append(uid)
+                        state["assignments"][str(uid)] = "tester"
+                        state["alive"].append(uid)
+                        state["names"][str(uid)] = 유저.display_name
+                else:
+                    state["test_members"] = [i for i in state["test_members"] if i != uid]
+                    mark_ghost(state,uid,"테스터 제외")
+                    state["assignments"].pop(str(uid),None)
+                state.update(id=uuid4().hex,test_access_pending=True)
+                save_night(interaction.guild_id,state)
+                await set_test_access(interaction.guild,state)
+                if 동작 == "삭제":
+                    await set_owned_mute(유저,False)
+                await refresh_test_panel(interaction.guild,state)
+        names = ", ".join(f"<@{uid}>" for uid in sorted(ids | {bot.owner_id}))
+        await interaction.followup.send(f"테스터 {동작} 완료\n{names}"[:1900],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+    except (ValueError,discord.HTTPException,sqlite3.Error) as error:
+        await interaction.followup.send(str(error) if isinstance(error,ValueError) else "명단 또는 권한 갱신에 실패했습니다. 다시 시도해 주세요.",ephemeral=True)
+
+
+async def test_phase(interaction, target):
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id,asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            require_test(state,interaction.user.id,control=True)
+            if interaction.message.id != state.get("test_panel_id"):
+                raise ValueError("현재 테스트 패널을 사용해 주세요.")
+            state.update(id=uuid4().hex,test_access_pending=True)
+            if target == "meeting" and state["phase"] == "night":
+                assignments = {int(uid):("doctor" if role == "tester" and uid in state["doctors"] else role) for uid,role in state["assignments"].items()}
+                result = NightActions(rules_for_state(state),assignments,set(state["alive"]),set(state["mafia"]),{int(k):v for k,v in state["doctors"].items()}).resolve()
+                state["test_last_result"] = {"killed":sorted(result.killed),"saved":sorted(result.saved)}
+                for uid in result.killed:
+                    mark_ghost(state,uid,"밤 사망")
+            else:
+                state["alive"] = list(state["test_members"])
+                state["ghosts"] = {}
+            state["phase"] = target
+            if target == "night":
+                state.update(mafia=[],police=[],doctors={},police_submitted=False)
+            if target == "meeting":
+                state["meeting_deadline"] = time.time()+MEETING_SECONDS
+            if target == "voting":
+                state.update(votes={},vote_id=uuid4().hex)
+            if target == "defense":
+                leaders = vote_leaders(state)
+                state["speaker_id"] = leaders[0] if len(leaders)==1 else interaction.user.id
+            save_night(interaction.guild_id,state)
+            await set_test_access(interaction.guild,state)
+            channel = await main_room(interaction.guild_id)
+            if target == "voting":
+                message = await send_event(channel,"투표",view=LiveVoteView())
+                state["vote_message_id"] = message.id
+            elif target == "defense":
+                await send_event(channel,"최후의 반론",f"<@{state['speaker_id']}>")
+            elif target == "meeting":
+                result = state.pop("test_last_result",{})
+                for kind,key in (("사망","killed"),("생존","saved")):
+                    for uid in result.get(key,[]):
+                        await send_event(channel,kind,f"<@{uid}>")
+                if not any(result.values()):
+                    await send_event(channel,"아침")
+            else:
+                await send_event(channel,"밤")
+            await refresh_test_panel(interaction.guild,state)
+        await interaction.followup.send("테스트 시점을 변경했습니다.",ephemeral=True)
+    except (ValueError,discord.HTTPException,sqlite3.Error,OSError) as error:
+        await interaction.followup.send(str(error) if isinstance(error,ValueError) else "시점 변경에 실패했습니다. 권한을 확인하고 다시 시도해 주세요.",ephemeral=True)
+
+
+class TestRoleModal(discord.ui.Modal, title="테스트 역할 선택"):
+    def __init__(self,state,user_id):
+        super().__init__(timeout=300)
+        self.session,self.owner = state["game_id"],user_id
+        self.pick = discord.ui.Select(options=[discord.SelectOption(label=ROLES[k].name,value=k,default=state["assignments"].get(str(user_id))==k) for k in ("tester","mafia","police","doctor","citizen")])
+        self.add_item(discord.ui.Label(text="체험할 역할",component=self.pick))
+
+    async def on_submit(self,interaction):
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        try:
+            async with lobby_locks.setdefault(interaction.guild_id,asyncio.Lock()):
+                state=load_night(interaction.guild_id)
+                require_test(state,interaction.user.id,self.session)
+                if interaction.user.id != self.owner:
+                    raise ValueError("본인의 역할만 선택할 수 있습니다.")
+                role=self.pick.values[0]
+                if role not in ROLES:
+                    raise ValueError("올바른 역할을 선택하세요.")
+                state["assignments"][str(self.owner)]=role
+                if self.owner not in state["alive"]:
+                    state["alive"].append(self.owner)
+                state["ghosts"].pop(str(self.owner),None)
+                state.update(id=uuid4().hex,mafia=[],police=[],doctors={},police_submitted=False,test_access_pending=True)
+                save_night(interaction.guild_id,state)
+                await set_test_access(interaction.guild,state)
+            await interaction.followup.send(f"{ROLES[role].name} 역할로 변경했습니다. 밤 행동 선택은 초기화됩니다.",ephemeral=True)
+        except (ValueError,discord.HTTPException,sqlite3.Error) as error:
+            await interaction.followup.send(str(error) if isinstance(error,ValueError) else "역할 권한을 적용하지 못했습니다. 다시 시도해 주세요.",ephemeral=True)
+
+
+class TestControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for label,target in (("아침","meeting"),("밤","night"),("투표","voting"),("최후의발언","defense")):
+            button=discord.ui.Button(label=label,style=discord.ButtonStyle.secondary,custom_id=f"mafia:test:{target}")
+            async def callback(interaction,phase=target):
+                await test_phase(interaction,phase)
+            button.callback=callback
+            self.add_item(button)
+
+    @discord.ui.button(label="역할",style=discord.ButtonStyle.primary,custom_id="mafia:test:role",row=1)
+    async def role(self,interaction,button):
+        try:
+            state=load_night(interaction.guild_id)
+            require_test(state,interaction.user.id)
+            if interaction.message.id != state.get("test_panel_id"):
+                raise ValueError("현재 테스트 패널을 사용해 주세요.")
+            await interaction.response.send_modal(TestRoleModal(state,interaction.user.id))
+        except ValueError as error:
+            await interaction.response.send_message(str(error),ephemeral=True)
