@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sqlite3
 from pathlib import Path
 
 import discord
@@ -34,7 +35,7 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return True
             await interaction.response.send_message("서버 관리 권한이 필요합니다.", ephemeral=True)
             return False
-        if command in ('외활요청', '정보') and interaction.guild_id is not None:
+        if command in ('외활요청', '정보', '인증') and interaction.guild_id is not None:
             return True
         if interaction.user.id == bot.owner_id or bot.has_role_category(interaction, '서버장'):
             return True
@@ -195,7 +196,7 @@ async def sync_permissions(interaction: discord.Interaction):
                         if channel.category_id is None:
                             excluded += 1
                             continue
-                        # Fetch the parent explicitly, so its latest overwrites are used.
+                                                                                         
                         category = await guild.fetch_channel(channel.category_id)
                         if channel.overwrites == category.overwrites:
                             unchanged += 1
@@ -215,7 +216,7 @@ async def sync_permissions(interaction: discord.Interaction):
                         if error.status == 429:
                             stopped = "요청 제한으로 중단했습니다."
                             break
-            # Leave time to report before the interaction token expires.
+                                                                        
             await asyncio.wait_for(apply(), timeout=780)
         except asyncio.TimeoutError:
             stopped = "처리 시간 제한으로 중단했습니다. 다시 실행하면 남은 방을 처리합니다."
@@ -245,6 +246,15 @@ register_server_compare(bot)
 bot.mafia = register_mafia(bot)
 
 
+def database():
+    path = os.getenv('ACTIVITY_DATABASE_PATH', str(Path(__file__).resolve().with_name('activity.sqlite3')))
+    return sqlite3.connect(path)
+
+
+import settings_panel
+settings_panel_feature = settings_panel.install(bot, {'database': database, 'is_suspended': lambda user_id: False})
+
+
 def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token or token == "여기에_봇_토큰을_입력하세요":
@@ -257,6 +267,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
