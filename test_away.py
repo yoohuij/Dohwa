@@ -199,8 +199,9 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
         self.away.bot = self.bot
 
     async def test_command_access_for_each_registered_command(self):
-        public = {'정보', '외활요청'}
+        public = {'정보', '외활요청', '인증'}
         permits = {'외활권 부여', '외활권 회수', '외활확인'}
+        owner_only = {'테스터', '테스트시작', '테스트종료'}
         for user_id, roles, allowed in [
             (5, (), None),
             (6, (40, 10), None),
@@ -214,9 +215,11 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
                     continue
                 interaction = self.interaction(1, user_id, roles, command)
                 with self.subTest(roles=roles, command=command.qualified_name):
+                    name = command.qualified_name
+                    expected = user_id == self.bot.owner_id if name in owner_only else allowed is None or name in allowed
                     self.assertEqual(
                         await self.bot.tree.interaction_check(interaction),
-                        allowed is None or command.qualified_name in allowed,
+                        expected,
                     )
 
     async def test_buttons_use_current_guild_role_mappings(self):

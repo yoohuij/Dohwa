@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from discord.ext import tasks
+from activity_stats import ActivityStats, DAY
 
 IDLE_LIMIT = 1800
 LOG = logging.getLogger(__name__)
@@ -100,10 +101,15 @@ class ActivityTracker:
         self.store = ActivityStore(os.getenv('ACTIVITY_DATABASE_PATH',
             str(Path(__file__).resolve().with_name('activity.sqlite3'))))
         self.clock = ActivityClock(self.store)
+        self.stats = ActivityStats(self.store.db)
+        self.voice_members = set()
+        self.voice_stamp = None
+        self.next_prune = 0
         self.online = False
 
     def snapshot(self):
         result = {}
+        voice_members = set()
         for guild in self.bot.guilds:
             if guild.unavailable:
                 continue
@@ -116,14 +122,29 @@ class ActivityTracker:
                     active = (len(people) >= 2 and channel != guild.afk_channel
                               and not any((voice.self_mute, voice.mute,
                                            voice.self_deaf, voice.deaf, voice.suppress)))
-                    result[(guild.id, member.id)] = active
-        return result
+                    key = guild.id, member.id
+                    result[key] = active
+                    if channel != guild.afk_channel:
+                        voice_members.add(key)
+        return result, voice_members
+
+    def record_voice(self, now, members):
+        wall_time = time.time()
+        if self.voice_stamp is not None:
+            self.stats.voice(self.voice_members, wall_time, now - self.voice_stamp)
+        self.voice_stamp = now
+        self.voice_members = members
+        if wall_time >= self.next_prune:
+            self.stats.prune(wall_time)
+            self.next_prune = wall_time + DAY
 
     def reconcile(self, message_key=None):
         if not self.online:
             return
         now = time.monotonic()
-        current = self.snapshot()
+        current, voice_members = self.snapshot()
+        if message_key is None:
+            self.record_voice(now, voice_members)
         for key in list(self.clock.sessions):
             if key not in current:
                 self.clock.leave(key, now)
@@ -138,7 +159,11 @@ class ActivityTracker:
 
     def disconnect(self):
         self.online = False
-        self.clock.interrupt(time.monotonic())
+        now = time.monotonic()
+        if self.voice_stamp is not None:
+            self.record_voice(now, set())
+            self.voice_stamp = None
+        self.clock.interrupt(now)
 
     @tasks.loop(seconds=10)
     async def tick(self):
@@ -151,7 +176,9 @@ class ActivityTracker:
 
     def message(self, message):
         if message.guild and not message.author.bot and not message.webhook_id:
-            self.reconcile((message.guild.id, message.author.id))
+            key = message.guild.id, message.author.id
+            self.stats.message(key, message.created_at.timestamp())
+            self.reconcile(key)
 
     def close(self):
         self.tick.cancel()

@@ -3,8 +3,11 @@ import sqlite3
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace as N
+from unittest.mock import AsyncMock, Mock, patch
 
 from PIL import Image, ImageColor
+from activity_stats import ActivitySummary
+from bot import bot
 from profile_card import ProfileStore, background, render_card, target_for, COLORS
 
 
@@ -53,19 +56,63 @@ class ProfileTests(unittest.TestCase):
         Image.new('RGB',(100,200),'#ff00ff').save(avatar,'PNG')
         for category in COLORS:
             card = render_card(avatar.getvalue(),'아주 긴 이름'*12,'서버 이름'*12,
-                               category,0,0,usable_seconds=0)
+                               category,ActivitySummary(0,0,(0,0,0),(0,0,0)),0,
+                               created_at=None,joined_at=None)
             with Image.open(io.BytesIO(card)) as image:
-                self.assertEqual(image.size,(1460,560))
-                self.assertEqual(image.getpixel((168,80)),(255,0,255))
-                self.assertEqual(image.getpixel((367,479)),(255,0,255))
+                self.assertEqual(image.size,(1000,710))
+                self.assertEqual(image.getpixel((67,45)),(255,0,255))
+                self.assertEqual(image.getpixel((114,140)),(255,0,255))
+                self.assertNotEqual(image.getpixel((66,45)),(255,0,255))
                 base = background(category)
-                self.assertEqual(image.getpixel((167,80)),base.getpixel((167,80)))
                 if category != '서버원':
                     palette = {color for _, color in base.getcolors(maxcolors=1024)}
                     self.assertIn(ImageColor.getrgb(COLORS[category]), palette)
-                self.assertEqual(image.getpixel((532,165)),base.getpixel((532,165)))
-                self.assertEqual(image.getpixel((1370,165)),base.getpixel((1370,165)))
-                self.assertNotEqual(image.getpixel((950,165)),base.getpixel((950,165)))
+
+    def test_permit_labels_are_only_drawn_for_authorized_render(self):
+        avatar = io.BytesIO()
+        Image.new('RGB', (96,96)).save(avatar, 'PNG')
+        summary = ActivitySummary(1248,336000,(12,68,143),(4320,20400,47700))
+        for permit in (None, True, False):
+            with patch('profile_card.draw_fit') as draw:
+                render_card(avatar.getvalue(),'유저','도 화','서버장',summary,9000,
+                            created_at=None,joined_at=None,permit=permit)
+                drawn = [args.args[1] for args in draw.call_args_list]
+                self.assertEqual('외활권 여부' in drawn, permit is not None)
+                self.assertIn('1,248회', drawn)
+                self.assertIn('93시간 20분', drawn)
+                self.assertIn('1시간 12분', drawn)
+
+
+class ProfileCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_authorized_cards_receive_permit_data(self):
+        member = N(id=42, display_name='테스트', roles=[], created_at=None, joined_at=None)
+        avatar = N()
+        avatar.with_static_format = lambda _: avatar
+        avatar.with_size = lambda _: avatar
+        avatar.read = AsyncMock(return_value=b'avatar')
+        member.display_avatar = avatar
+        guild = N(name='도 화', fetch_member=AsyncMock(return_value=member))
+        command = bot.tree.get_command('정보')
+        tracker = N(reconcile=Mock(), stats=N(summary=Mock()))
+        profile_store = N(category=Mock(return_value='서버원'), permit=Mock(return_value=True))
+        away = N(store=N(balance=Mock(return_value=N(available_seconds=9000))))
+        with (
+            patch.object(bot, 'owner_id', 1),
+            patch.object(bot, 'activity_tracker', tracker),
+            patch.object(bot, 'profile_store', profile_store),
+            patch.object(bot, 'away', away),
+            patch.object(bot, 'has_role_category', return_value=False),
+            patch('profile_card.render_card', return_value=b'image') as render,
+        ):
+            for user_id, private in ((2,False), (1,True)):
+                interaction = N(
+                    guild=guild, guild_id=10, user=N(id=user_id),
+                    response=N(defer=AsyncMock()), followup=N(send=AsyncMock()),
+                )
+                await command.callback(interaction, 유저=member)
+                self.assertIs(render.call_args.kwargs['permit'], True if private else None)
+                self.assertEqual(interaction.followup.send.await_args.kwargs['ephemeral'], private)
+            profile_store.permit.assert_called_once_with(10, 42)
 
 
 if __name__ == '__main__':
