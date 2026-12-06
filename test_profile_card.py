@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace as N
 from unittest.mock import AsyncMock, Mock, patch
 
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageOps
 from activity_stats import ActivitySummary
 from bot import bot
-from profile_card import ProfileStore, background, render_card, target_for, COLORS
+from profile_card import ASSETS, SIZE, ProfileStore, background, render_card, target_for, COLORS
 
 
 @dataclass(order=True)
@@ -64,9 +64,18 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(image.getpixel((114,140)),(255,0,255))
                 self.assertNotEqual(image.getpixel((66,45)),(255,0,255))
                 base = background(category)
-                if category != '서버원':
+                if category not in ('서버장', '서버원'):
                     palette = {color for _, color in base.getcolors(maxcolors=1024)}
                     self.assertIn(ImageColor.getrgb(COLORS[category]), palette)
+
+    def test_owner_and_member_render_with_their_assigned_background_assets(self):
+        for category, filename in (
+            ('서버장', 'profile_background.jpg'),
+            ('서버원', 'profile_member_silver.jpg'),
+        ):
+            with self.subTest(category=category), Image.open(ASSETS / filename) as source:
+                expected = ImageOps.fit(source.convert('RGB'), SIZE, method=Image.Resampling.LANCZOS)
+                self.assertEqual(background(category).tobytes(), expected.tobytes())
 
     def test_permit_labels_are_only_drawn_for_authorized_render(self):
         avatar = io.BytesIO()

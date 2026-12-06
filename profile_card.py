@@ -21,12 +21,12 @@ KST = timezone(timedelta(hours=9))
 CATEGORIES = ('서버장','총관리자','단속팀장','단속팀','홍보팀장','홍보팀',
               '활동팀장','활동팀','뉴관팀장','뉴관팀')
 COLORS = {
-    '서버장': '#17294b', '총관리자': '#101116',
+    '서버장': '#8bc3df', '총관리자': '#101116',
     '단속팀장': '#701c29', '단속팀': '#c73441',
     '홍보팀장': '#462567', '홍보팀': '#884fc2',
     '활동팀장': '#8c6718', '활동팀': '#f1cf48',
     '뉴관팀장': '#487023', '뉴관팀': '#b7db66',
-    '서버원': '#8bc3df',
+    '서버원': '#b9c4d1',
 }
 
 
@@ -80,9 +80,10 @@ class ProfileStore:
 
 @lru_cache(maxsize=12)
 def background(category):
-    with Image.open(ASSETS / 'profile_background.jpg') as source:
+    filename = 'profile_member_silver.jpg' if category == '서버원' else 'profile_background.jpg'
+    with Image.open(ASSETS / filename) as source:
         base = ImageOps.fit(source.convert('RGB'), SIZE, method=Image.Resampling.LANCZOS)
-    if category == '서버원':
+    if category in ('서버장', '서버원'):
         return base
     red, green, blue = base.split()
     smoke = ImageChops.darker(ImageChops.darker(red, green), blue)
@@ -112,8 +113,8 @@ def draw_fit(draw, text, box, size, color, align='left', *, bold=False):
 
 def role_palette(category):
     color = ImageColor.getrgb(COLORS.get(category, COLORS['서버원']))
-    if category == '서버장':
-        return '#202e49', '#bed2f0', '#526783'
+    if category == '서버원':
+        return '#40516a', '#f1f5fc', '#8294ab'
     targets = ((24,28,37), (244,247,255), (200,209,229))
     weights = (0.70, 0.76, 0.46)
     return tuple(tuple(round(a * (1 - weight) + b * weight) for a,b in zip(color,target))
@@ -132,7 +133,7 @@ def render_card(avatar, nickname, server_name, category, summary, available_seco
     canvas = background(category).copy()
     panel, accent, edge = role_palette(category)
     white, muted = '#f5f8ff', '#d1daea'
-    light_background = category in ('서버원', '활동팀', '뉴관팀')
+    light_background = category in ('서버장', '서버원', '활동팀', '뉴관팀')
     ink = '#15243c' if light_background else white
     secondary = '#213d57' if light_background else accent
     draw = ImageDraw.Draw(canvas)
