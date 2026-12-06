@@ -129,7 +129,7 @@ def format_profile_date(value):
 
 
 def render_card(avatar, nickname, server_name, category, summary, available_seconds,
-                *, created_at, joined_at, permit=None):
+                *, created_at, joined_at):
     canvas = background(category).copy()
     panel, accent, edge = role_palette(category)
     white, muted = '#f5f8ff', '#d1daea'
@@ -159,10 +159,8 @@ def render_card(avatar, nickname, server_name, category, summary, available_seco
     draw_fit(draw, '종합', (58,193,942,230), 30, accent, 'center', bold=True)
     draw.line((58,244,942,244), fill=edge)
     draw.line((58,319,942,319), fill=edge)
-    draw.line((500,260 if permit is not None else 328,500,380), fill=edge)
-    row(58, 476 if permit is not None else 942, 269, '외활 가능 시간', format_activity_time(available_seconds), 28)
-    if permit is not None:
-        row(524, 941, 269, '외활권 여부', '보유' if permit else '없음', 28)
+    draw.line((500,328,500,380), fill=edge)
+    row(58, 942, 269, '외활 가능 시간', format_activity_time(available_seconds), 28)
     row(58, 476, 337, '누적 채팅', f'{summary.messages:,}회', 28)
     row(524, 941, 337, '누적 음성', format_activity_time(summary.voice_seconds), 28)
 
@@ -192,9 +190,7 @@ def register(bot):
     @app_commands.describe(유저='정보를 확인할 서버원 (생략하면 본인)')
     @app_commands.checks.cooldown(1,5,key=lambda i:(i.guild_id,i.user.id))
     async def info(interaction: discord.Interaction, 유저: discord.Member | None = None):
-        private = (interaction.user.id == bot.owner_id
-                   or bot.has_role_category(interaction, '서버장', '총관리자'))
-        await interaction.response.defer(ephemeral=private, thinking=True)
+        await interaction.response.defer(thinking=True)
         target = target_for(interaction,유저)
         try:
             member = await interaction.guild.fetch_member(target.id)
@@ -203,14 +199,13 @@ def register(bot):
             category = db.category(interaction.guild_id,member.roles)
             balance = bot.away.store.balance(interaction.guild_id,member.id)
             summary = bot.activity_tracker.stats.summary(interaction.guild_id, member.id, time.time())
-            permit = db.permit(interaction.guild_id, member.id) if private else None
             avatar = await member.display_avatar.with_static_format('png').with_size(1024).read()
             async with render_lock:
                 card = await asyncio.to_thread(render_card,avatar,member.display_name,
                     interaction.guild.name,category,summary,balance.available_seconds,
-                    created_at=member.created_at,joined_at=member.joined_at,permit=permit)
+                    created_at=member.created_at,joined_at=member.joined_at)
             await interaction.followup.send(file=discord.File(io.BytesIO(card),filename=f'profile-{member.id}.png'),
-                ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
+                allowed_mentions=discord.AllowedMentions.none())
         except discord.NotFound:
             await interaction.followup.send('현재 서버에서 해당 유저를 찾을 수 없습니다.',ephemeral=True)
         except (discord.HTTPException,OSError,ValueError):

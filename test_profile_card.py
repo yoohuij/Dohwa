@@ -77,23 +77,22 @@ class ProfileTests(unittest.TestCase):
                 expected = ImageOps.fit(source.convert('RGB'), SIZE, method=Image.Resampling.LANCZOS)
                 self.assertEqual(background(category).tobytes(), expected.tobytes())
 
-    def test_permit_labels_are_only_drawn_for_authorized_render(self):
+    def test_public_card_draws_activity_without_permit_labels(self):
         avatar = io.BytesIO()
         Image.new('RGB', (96,96)).save(avatar, 'PNG')
         summary = ActivitySummary(1248,336000,(12,68,143),(4320,20400,47700))
-        for permit in (None, True, False):
-            with patch('profile_card.draw_fit') as draw:
-                render_card(avatar.getvalue(),'유저','도 화','서버장',summary,9000,
-                            created_at=None,joined_at=None,permit=permit)
-                drawn = [args.args[1] for args in draw.call_args_list]
-                self.assertEqual('외활권 여부' in drawn, permit is not None)
-                self.assertIn('1,248회', drawn)
-                self.assertIn('93시간 20분', drawn)
-                self.assertIn('1시간 12분', drawn)
+        with patch('profile_card.draw_fit') as draw:
+            render_card(avatar.getvalue(),'유저','도 화','서버장',summary,9000,
+                        created_at=None,joined_at=None)
+            drawn = [args.args[1] for args in draw.call_args_list]
+            self.assertNotIn('외활권 여부', drawn)
+            self.assertIn('1,248회', drawn)
+            self.assertIn('93시간 20분', drawn)
+            self.assertIn('1시간 12분', drawn)
 
 
 class ProfileCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_authorized_cards_receive_permit_data(self):
+    async def test_members_and_admins_both_send_public_cards_without_permit_data(self):
         member = N(id=42, display_name='테스트', roles=[], created_at=None, joined_at=None)
         avatar = N()
         avatar.with_static_format = lambda _: avatar
@@ -110,18 +109,19 @@ class ProfileCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, 'activity_tracker', tracker),
             patch.object(bot, 'profile_store', profile_store),
             patch.object(bot, 'away', away),
-            patch.object(bot, 'has_role_category', return_value=False),
             patch('profile_card.render_card', return_value=b'image') as render,
         ):
-            for user_id, private in ((2,False), (1,True)):
+            for user_id, privileged in ((2,False), (1,False), (3,True)):
                 interaction = N(
                     guild=guild, guild_id=10, user=N(id=user_id),
                     response=N(defer=AsyncMock()), followup=N(send=AsyncMock()),
                 )
-                await command.callback(interaction, 유저=member)
-                self.assertIs(render.call_args.kwargs['permit'], True if private else None)
-                self.assertEqual(interaction.followup.send.await_args.kwargs['ephemeral'], private)
-            profile_store.permit.assert_called_once_with(10, 42)
+                with patch.object(bot, 'has_role_category', return_value=privileged):
+                    await command.callback(interaction, 유저=member)
+                self.assertNotIn('permit', render.call_args.kwargs)
+                self.assertFalse(interaction.response.defer.await_args.kwargs.get('ephemeral', False))
+                self.assertFalse(interaction.followup.send.await_args.kwargs.get('ephemeral', False))
+            profile_store.permit.assert_not_called()
 
 
 if __name__ == '__main__':

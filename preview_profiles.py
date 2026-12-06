@@ -25,7 +25,7 @@ def main():
     for index,category in enumerate(COLORS):
         card = render_card(data.getvalue(),'도화','도화의 쉼터',category,summary,9000,
                            created_at=datetime(2024,12,1,tzinfo=timezone.utc),
-                           joined_at=datetime(2026,11,16,tzinfo=timezone.utc),permit=True)
+                           joined_at=datetime(2026,11,16,tzinfo=timezone.utc))
         (out / f'card_{index+1:02}.png').write_bytes(card)
         with Image.open(io.BytesIO(card)) as image:
             thumbnail = image.resize((thumbnail_width,thumbnail_height),Image.Resampling.LANCZOS)
