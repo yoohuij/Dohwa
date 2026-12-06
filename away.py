@@ -12,26 +12,26 @@ from activity import format_activity_time
 LOG = logging.getLogger(__name__)
 END_TEXT = '외활이 끝났습니다! 다시 서버로 돌아오세요!'
 START_TEXT = '외활이 허락되었습니다! 지금부터 시간이 지나갑니다.'
-SECONDS_PER_AWAY_HOUR = 5 * 3600
+ACTIVITY_TO_AWAY_RATIO = 5
 
 
 @dataclass(frozen=True)
 class TimeBalance:
     activity_seconds: float
     usable_seconds: float
-    away_credits: int
+    away_credit_seconds: float
 
     @property
-    def away_hours(self):
-        return int(self.usable_seconds // SECONDS_PER_AWAY_HOUR) + self.away_credits
+    def away_seconds(self):
+        return self.usable_seconds / ACTIVITY_TO_AWAY_RATIO + self.away_credit_seconds
 
     @property
     def available_hours(self):
-        return max(0, self.away_hours)
+        return int(self.available_seconds // 3600)
 
     @property
     def available_seconds(self):
-        return max(0, self.usable_seconds / 5 + self.away_credits * 3600)
+        return max(0, self.away_seconds)
 
 
 class AwayStore:
@@ -43,6 +43,9 @@ class AwayStore:
                     guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS away_hour_adjustments (
                     guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, hours INTEGER NOT NULL,
+                    PRIMARY KEY(guild_id,user_id));
+                CREATE TABLE IF NOT EXISTS away_time_adjustments (
+                    guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, seconds REAL NOT NULL,
                     PRIMARY KEY(guild_id,user_id));
                 CREATE TABLE IF NOT EXISTS usable_activity_adjustments (
                     guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, seconds REAL NOT NULL,
@@ -56,7 +59,8 @@ class AwayStore:
                     start_dm TEXT NOT NULL DEFAULT 'pending',
                     end_dm TEXT NOT NULL DEFAULT 'pending', end_message INTEGER,
                     dirty INTEGER NOT NULL DEFAULT 1, last_call REAL NOT NULL DEFAULT 0,
-                    credit_hours_used INTEGER NOT NULL DEFAULT 0);
+                    credit_hours_used INTEGER NOT NULL DEFAULT 0,
+                    credit_seconds_used REAL NOT NULL DEFAULT 0);
                 CREATE UNIQUE INDEX IF NOT EXISTS away_one_open ON away_requests(guild_id,user_id)
                     WHERE status IN ('pending','active');
             ''')
@@ -66,6 +70,10 @@ class AwayStore:
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(away_requests)')}
+            if 'credit_seconds_used' not in columns:
+                self.db.execute(
+                    'ALTER TABLE away_requests ADD COLUMN credit_seconds_used REAL NOT NULL DEFAULT 0'
+                )
             if 'credit_hours_used' in columns:
                 return
             self.db.execute(
@@ -120,8 +128,9 @@ class AwayStore:
         row = self.db.execute('SELECT active_seconds FROM activity_totals WHERE guild_id=? AND user_id=?',
                               key).fetchone()
         seconds = row[0] if row else 0
-        activity_used, credits_used = self.db.execute(
-            """SELECT COALESCE(SUM(hours-credit_hours_used),0), COALESCE(SUM(credit_hours_used),0)
+        used, credits_used = self.db.execute(
+            """SELECT COALESCE(SUM(hours * 3600),0),
+                      COALESCE(SUM(credit_hours_used * 3600 + credit_seconds_used),0)
                FROM away_requests WHERE guild_id=? AND user_id=? AND status IN ('active','ended')""",
             key,
         ).fetchone()
@@ -129,38 +138,41 @@ class AwayStore:
             'SELECT hours FROM away_hour_adjustments WHERE guild_id=? AND user_id=?',
             key,
         ).fetchone()
+        time_adjustment = self.db.execute(
+            'SELECT seconds FROM away_time_adjustments WHERE guild_id=? AND user_id=?', key,
+        ).fetchone()
         activity_adjustment = self.db.execute(
             'SELECT seconds FROM usable_activity_adjustments WHERE guild_id=? AND user_id=?',
             key,
         ).fetchone()
-        usable = seconds - activity_used * SECONDS_PER_AWAY_HOUR
+        usable = seconds - (used - credits_used) * ACTIVITY_TO_AWAY_RATIO
         return TimeBalance(seconds, usable + (activity_adjustment[0] if activity_adjustment else 0),
-                           (credits[0] if credits else 0) - credits_used)
+                           (credits[0] * 3600 if credits else 0)
+                           + (time_adjustment[0] if time_adjustment else 0) - credits_used)
 
-    def adjust_hours(self, guild_id, user_id, hours):
-        if not hours:
-            raise ValueError('0시간은 조정할 수 없습니다.')
+    def adjust_away_seconds(self, guild_id, user_id, seconds):
+        if not seconds:
+            raise ValueError('수치에 0이 아닌 정수를 입력해 주세요.')
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             balance = self.balance(guild_id, user_id)
-            available = balance.available_hours + hours
-            if available < 0:
-                raise ValueError('현재 외활 가능 시간을 초과하여 감소시킬 수 없습니다.')
-            # Apply the requested change to the visible balance, even after an activity correction.
+            available = max(0, balance.available_seconds + seconds)
+            if seconds < 0 and balance.available_seconds == 0:
+                return 0
             self.db.execute(
-                '''INSERT INTO away_hour_adjustments (guild_id, user_id, hours) VALUES (?, ?, ?)
-                   ON CONFLICT(guild_id,user_id) DO UPDATE SET hours=hours+excluded.hours''',
-                (guild_id, user_id, available - balance.away_hours),
+                '''INSERT INTO away_time_adjustments (guild_id, user_id, seconds) VALUES (?, ?, ?)
+                   ON CONFLICT(guild_id,user_id) DO UPDATE SET seconds=seconds+excluded.seconds''',
+                (guild_id, user_id, available - balance.away_seconds),
             )
         return available
 
-    def adjust_activity_hours(self, guild_id, user_id, hours):
-        if not hours:
-            raise ValueError('0시간은 조정할 수 없습니다.')
+    def adjust_activity_seconds(self, guild_id, user_id, seconds):
+        if not seconds:
+            raise ValueError('수치에 0이 아닌 정수를 입력해 주세요.')
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             balance = self.balance(guild_id, user_id)
-            usable = max(0, balance.usable_seconds) + hours * 3600.0
+            usable = max(0, balance.usable_seconds) + seconds
             if usable < 0:
                 raise ValueError('사용 가능 활동시간을 초과하여 감소시킬 수 없습니다.')
             self.db.execute(
@@ -202,8 +214,8 @@ class AwayStore:
                 balance = self.balance(row['guild_id'], row['user_id'])
                 if row['hours'] > balance.available_hours:
                     raise ValueError('현재 외활 가능 시간이 부족합니다. 거절 처리해 주세요.')
-                credits = min(row['hours'], max(0, balance.away_credits))
-            self.db.execute('UPDATE away_requests SET status=?,reviewer_id=?,started=?,ends=?,credit_hours_used=?,dirty=1 WHERE id=?',
+                credits = min(row['hours'] * 3600, max(0, balance.away_credit_seconds))
+            self.db.execute('UPDATE away_requests SET status=?,reviewer_id=?,started=?,ends=?,credit_seconds_used=?,dirty=1 WHERE id=?',
                             ('active' if approve else 'rejected',reviewer_id,
                              now if approve else None,now+row['hours']*3600 if approve else None,credits,request_id))
         return self.get(request_id)

@@ -129,19 +129,23 @@ async def ping(interaction: discord.Interaction):
     )
 
 
+TIME_UNITS = [app_commands.Choice(name="시간", value=3600), app_commands.Choice(name="분", value=60)]
+
+
 @bot.tree.command(name="외활시간추가감소", description="서버장·도화 소유자: 유저의 외활 가능 시간을 조정합니다.")
 @app_commands.guild_only()
-@app_commands.describe(시간="양수는 추가, 음수는 감소. 단위는 시간입니다.")
-async def adjust_away_time(interaction: discord.Interaction, 유저: discord.Member, 시간: int):
+@app_commands.describe(수치="정수를 입력합니다. 양수는 추가, 음수는 감소.", 단위="시간 또는 분을 선택합니다.")
+@app_commands.choices(단위=TIME_UNITS)
+async def adjust_away_time(interaction: discord.Interaction, 유저: discord.Member, 수치: int, 단위: app_commands.Choice[int]):
     await interaction.response.defer(ephemeral=True)
     bot.activity_tracker.reconcile()
     try:
-        available = bot.away.store.adjust_hours(interaction.guild_id, 유저.id, 시간)
+        available = bot.away.store.adjust_away_seconds(interaction.guild_id, 유저.id, 수치 * 단위.value)
     except ValueError as error:
         await interaction.followup.send(str(error), ephemeral=True)
         return
     await interaction.followup.send(
-        f"{유저.mention} 외활 가능 시간 {시간:+d}시간. 현재 {available}시간.",
+        f"{유저.mention} 외활 가능 시간 {수치:+d}{단위.name} 요청. 현재 {format_activity_time(available)}.",
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
@@ -149,18 +153,19 @@ async def adjust_away_time(interaction: discord.Interaction, 유저: discord.Mem
 
 @bot.tree.command(name="활동시간추가감소", description="서버장·도화 소유자: 유저가 사용 가능한 활동시간을 조정합니다.")
 @app_commands.guild_only()
-@app_commands.describe(시간="양수는 추가, 음수는 감소. 단위는 시간입니다.")
-async def adjust_activity_time(interaction: discord.Interaction, 유저: discord.Member, 시간: int):
+@app_commands.describe(수치="정수를 입력합니다. 양수는 추가, 음수는 감소.", 단위="시간 또는 분을 선택합니다.")
+@app_commands.choices(단위=TIME_UNITS)
+async def adjust_activity_time(interaction: discord.Interaction, 유저: discord.Member, 수치: int, 단위: app_commands.Choice[int]):
     await interaction.response.defer(ephemeral=True)
     bot.activity_tracker.reconcile()
     try:
-        balance = bot.away.store.adjust_activity_hours(interaction.guild_id, 유저.id, 시간)
+        balance = bot.away.store.adjust_activity_seconds(interaction.guild_id, 유저.id, 수치 * 단위.value)
     except ValueError as error:
         await interaction.followup.send(str(error), ephemeral=True)
         return
     usable = format_activity_time(balance.usable_seconds)
     await interaction.followup.send(
-        f"{유저.mention} 사용 가능 활동시간 {시간:+d}시간. 현재 {usable}, 외활 가능 {balance.available_hours}시간.",
+        f"{유저.mention} 사용 가능 활동시간 {수치:+d}{단위.name}. 현재 {usable}, 외활 가능 {format_activity_time(balance.available_seconds)}.",
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )

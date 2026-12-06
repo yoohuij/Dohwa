@@ -37,16 +37,17 @@ class AwayTests(unittest.TestCase):
         self.assertEqual(self.store.rows('SELECT * FROM away_requests'),[])
 
     def test_adjusted_hours_are_spendable_and_saved(self):
-        self.assertEqual(self.store.adjust_hours(1, 2, 2), 5)
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, 7200), 18000)
         self.store.request(1, 1, 2, 4)
         self.store.decide(1, 5, True, 1000)
-        self.assertEqual(self.store.adjust_hours(1, 2, -1), 0)
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, -10800), 0)
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, -60), 0)
         with self.assertRaises(ValueError):
-            self.store.adjust_hours(1, 2, -1)
-        with self.assertRaises(ValueError):
-            self.store.adjust_hours(1, 2, 0)
+            self.store.adjust_away_seconds(1, 2, 0)
         self.assertEqual(AwayStore(self.db).available(1, 2), (0, 54000))
         self.assertEqual(self.store.available(2, 2), (0, 0))
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, 60), 60)
+        self.assertEqual(self.store.get(1)['status'], 'active')
 
     def test_approval_and_activity_adjustment_change_only_usable_activity(self):
         with self.db:
@@ -58,19 +59,19 @@ class AwayTests(unittest.TestCase):
         self.assertEqual((balance.activity_seconds, balance.usable_seconds), (55800, 19800))
         self.assertEqual(balance.available_seconds, 3960)
         with self.assertRaises(ValueError):
-            self.store.adjust_activity_hours(1, 2, -6)
-        adjusted = self.store.adjust_activity_hours(1, 2, -1)
+            self.store.adjust_activity_seconds(1, 2, -21600)
+        adjusted = self.store.adjust_activity_seconds(1, 2, -3600)
         self.assertEqual((adjusted.activity_seconds, adjusted.usable_seconds), (55800, 16200))
         self.assertEqual(adjusted.available_hours, 0)
         with self.assertRaises(ValueError):
             self.store.request(2, 1, 2, 1)
-        self.assertEqual(self.store.adjust_activity_hours(1, 2, 1).available_hours, 1)
+        self.assertEqual(self.store.adjust_activity_seconds(1, 2, 3600).available_hours, 1)
 
     def test_granting_away_credits_does_not_refund_used_activity(self):
         self.store.request(1, 1, 2, 2)
         self.store.decide(1, 5, True, 1000)
         self.store.expire(8200)
-        self.store.adjust_hours(1, 2, 1)
+        self.store.adjust_away_seconds(1, 2, 3600)
         self.assertEqual(self.store.balance(1, 2).usable_seconds, 18000)
         self.store.request(2, 1, 2, 1)
         self.store.decide(2, 5, True, 9000)
@@ -78,18 +79,20 @@ class AwayTests(unittest.TestCase):
         self.assertEqual(self.store.available(1, 2), (1, 54000))
 
     def test_legacy_approval_migration_keeps_away_balance(self):
-        self.store.adjust_hours(1, 2, 2)
+        with self.db:
+            self.db.execute('INSERT INTO away_hour_adjustments VALUES (1, 2, 2)')
         self.store.request(1, 1, 2, 1)
         self.store.decide(1, 5, True, 1000)
         self.store.expire(4600)
         self.store.request(2, 1, 2, 2)
         self.store.decide(2, 5, True, 5000)
         self.db.execute('ALTER TABLE away_requests DROP COLUMN credit_hours_used')
+        self.db.execute('ALTER TABLE away_requests DROP COLUMN credit_seconds_used')
         migrated = AwayStore(self.db)
         self.assertEqual(migrated.available(1, 2), (2, 54000))
         self.assertEqual(migrated.get(1)['credit_hours_used'], 1)
         self.assertEqual(migrated.get(2)['credit_hours_used'], 1)
-        migrated.adjust_hours(1, 2, 1)
+        migrated.adjust_away_seconds(1, 2, 3600)
         self.assertEqual(AwayStore(self.db).get(2)['credit_hours_used'], 1)
 
     def test_positive_adjustment_adds_to_visible_balance_after_activity_correction(self):
@@ -97,9 +100,20 @@ class AwayTests(unittest.TestCase):
         self.store.decide(1, 5, True, 1000)
         with self.db:
             self.db.execute('UPDATE activity_totals SET active_seconds=0')
-        self.assertEqual(self.store.adjust_hours(1, 2, 2), 2)
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, 7200), 7200)
         self.assertEqual(self.store.available(1, 2), (2, 0))
         self.assertEqual(self.store.get(1)['status'], 'active')
+
+    def test_minute_adjustments_count_toward_approval_and_balance(self):
+        self.store.adjust_activity_seconds(1, 2, -300)
+        self.store.adjust_away_seconds(1, 2, 120)
+        self.assertEqual(self.store.available(1, 2), (3, 54000))
+        self.store.request(1, 1, 2, 3)
+        row = self.store.decide(1, 5, True, 1000)
+        self.assertEqual(row['credit_seconds_used'], 120)
+        self.assertEqual(AwayStore(self.db).balance(1, 2).available_seconds, 60)
+        self.assertEqual(self.store.adjust_away_seconds(1, 2, -180), 0)
+        self.assertEqual(self.store.balance(1, 2).available_seconds, 0)
 
     def test_approval_spends_once(self):
         self.store.request(10,1,2,2)
