@@ -847,6 +847,9 @@ async def main_room(guild_id):
 
 async def send_event(channel, kind, target="", **kwargs):
     embed, files = event_card(kind, target)
+    if kind in ("아침", "밤"):
+        kwargs["content"] = f"# {embed.title}"
+        embed.title = None
     if kind == "최후의 반론":
         embed.description = f"{target}님의 최후의 반론입니다.\n이 시간에는 해당 참가자만 발언할 수 있습니다."
     try:
@@ -2109,7 +2112,7 @@ def register(client):
     bot = client
     if client.tree.get_command("마피아") is None:
         client.tree.add_command(mafia_commands)
-    for command in (manage_testers, start_test, stop_test):
+    for command in (manage_testers, start_test, stop_test, revive_test_player):
         existing = client.tree.get_command(command.name)
         if existing is not None and existing is not command:
             raise RuntimeError(f"명령어 이름 충돌: /{command.name}")
@@ -2314,6 +2317,33 @@ async def stop_test(interaction: discord.Interaction):
         return
     await interaction.response.defer(ephemeral=True,thinking=True)
     await stop_test_response(interaction)
+
+
+@app_commands.command(name="부활", description="마피아 테스트 중 사망한 참가자를 기존 직업으로 부활시킵니다.")
+@app_commands.guild_only()
+@app_commands.describe(유저="부활시킬 테스트 참가자")
+async def revive_test_player(interaction: discord.Interaction, 유저: discord.Member):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            state = load_night(interaction.guild_id)
+            require_test(state, interaction.user.id)
+            if interaction.user.id != bot.owner_id and not test_admin(state, interaction.user.id):
+                raise ValueError("도화 소유자 또는 테스터 역할만 부활시킬 수 있습니다.")
+            uid = 유저.id
+            if 유저.bot or uid not in state["test_members"] or str(uid) not in state["assignments"]:
+                raise ValueError("현재 테스트에 참가 중인 유저를 선택해 주세요.")
+            was_alive = uid in state["alive"]
+            if not was_alive:
+                state["alive"].append(uid)
+            state.setdefault("ghosts", {}).pop(str(uid), None)
+            state["test_access_pending"] = True
+            save_night(interaction.guild_id, state)
+            await set_test_access(interaction.guild, state)
+        message = "이미 생존 중입니다. 현재 시점에 맞게 권한을 갱신했습니다." if was_alive else "부활했습니다. 기존 직업과 현재 시점에 맞게 권한을 복구했습니다."
+        await interaction.followup.send(f"{유저.mention}님은 {message}", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    except (ValueError, discord.HTTPException, sqlite3.Error) as error:
+        await interaction.followup.send(str(error) if isinstance(error, ValueError) else "부활 또는 권한 갱신에 실패했습니다. /부활로 다시 시도해 주세요.", ephemeral=True)
 
 
 @app_commands.command(name="테스터", description="소유자 전용: 마피아 테스터를 추가·삭제하거나 조회합니다.")

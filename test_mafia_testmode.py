@@ -98,6 +98,34 @@ async def checks():
         for kind in ('mafia','police','doctor'):
             g['validate_action'](state,2,kind)
         assert await g['mafia_admin_check'](interaction(2))
+        state['assignments']['1']='doctor'
+        g['mark_ghost'](state,1,'밤 사망')
+        g['save_night'](10,state)
+        with patch.dict(g, sync_game_voice=AsyncMock()) as _:
+            await g['revive_test_player'].callback(interaction(2),members[1])
+            assert g['sync_game_voice'].await_count==1
+        revived=g['load_night'](10)
+        assert 1 in revived['alive'] and '1' not in revived['ghosts']
+        assert revived['assignments']['1']=='doctor' and revived['phase']=='night'
+        assert rooms['doctor'].overwrites[members[1]].view_channel
+        assert not rooms['ghost'].overwrites[members[1]].view_channel
+        await g['revive_test_player'].callback(interaction(2),members[1])
+        assert g['load_night'](10)['alive'].count(1)==1
+        before=g['load_night'](10)
+        await g['revive_test_player'].callback(interaction(3),members[1])
+        await g['revive_test_player'].callback(interaction(2),members[3])
+        assert g['load_night'](10)==before
+        for phase,muted in [('night',True),('meeting',False),('defense',True)]:
+            members[1].voice=S(channel=rooms['voice'])
+            voiced=dict(revived,phase=phase,speaker_id=2)
+            with patch.dict(g,set_owned_mute=AsyncMock()):
+                await g['sync_member_voice'](members[1],voiced)
+                g['set_owned_mute'].assert_awaited_once_with(members[1],muted)
+        members[1].voice=None
+        for kind in ('아침','밤'):
+            await g['send_event'](rooms['main'],kind)
+            sent=rooms['main'].send.call_args.kwargs
+            assert sent['content'].startswith('# ') and sent['embed'].title is None
         state['police_submitted']=True
         g['ActionModal'](state,'police',2)
         oldmodal=g['TestRoleModal'](state,2)
@@ -113,6 +141,8 @@ async def checks():
         assert g['load_night'](10)['test_ending']
         rooms['voice'].edit.side_effect=None
         await g['stop_test'].callback(interaction())
+        assert g['load_night'](10)=={'phase':'idle'}
+        await g['revive_test_player'].callback(interaction(),members[1])
         assert g['load_night'](10)=={'phase':'idle'}
         assert all(r.purge.await_count>=1 for k,r in rooms.items() if k not in ('voice','category'))
         for kind,room in rooms.items():

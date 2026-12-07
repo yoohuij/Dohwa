@@ -19,6 +19,11 @@ class DohwaCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction):
         bot = self.client
         command = interaction.command.qualified_name if interaction.command else None
+        if command == "부활":
+            if interaction.guild_id is not None and (interaction.user.id == bot.owner_id or bot.mafia.test_admin(interaction)):
+                return True
+            await interaction.response.send_message("마피아 테스트 중 소유자 또는 테스터 역할만 사용할 수 있습니다.", ephemeral=True)
+            return False
         if command in ("테스트시작", "테스트종료", "테스터"):
             if interaction.guild_id is not None and interaction.user.id == bot.owner_id:
                 return True
