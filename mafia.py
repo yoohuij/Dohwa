@@ -787,7 +787,7 @@ def event_card(kind, target):
     if kind == "생존":
         filename = SURVIVAL_IMAGES[1] if randrange(100) < 3 else SURVIVAL_IMAGES[0]
     if kind in ("사망", "생존", "투표 사망"):
-        embed.description = "# " + title.replace("{target}", target)
+        embed.description = "**" + title.replace("{target}", target) + "**"
     else:
         embed.title = title
     files = []
