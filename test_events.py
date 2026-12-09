@@ -34,8 +34,62 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(embed.colour.value, 0xF1C40F)
         self.assertEqual(embed.description, '아래 버튼을 눌러 참가하세요!\n\n**남은시간**\n10분\n\n**신청자 수**\n3명\n\n-# <t:100:R>')
 
+    def test_reroll_preserves_entries_and_revokes_previous_result(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        store = EventStore(db)
+        store.open_event(1, 10, 20, 30, 300, 2)
+        for user_id in (41, 42, 43):
+            store.join(10, 30, user_id, 100)
+        with self.assertRaisesRegex(ValueError, '이벤트종료'):
+            store.reroll(2, 10, 20, 101)
+        store.draw(1)
+        store.set_result(1, 60)
+        first = set(store.winners(1))
+        self.assertIsNotNone(store.winner_event(10, 60, next(iter(first))))
+        store.reroll(2, 10, 20, 301)
+        replacement = {41, 42, 43} - first
+        reopened = EventStore(db)
+        self.assertEqual(set(reopened.winners(2)), replacement)
+        self.assertIsNone(reopened.winner_event(10, 60, next(iter(first))))
+        self.assertEqual(reopened.ready_events(301), [2])
+        reopened.set_result(2, 70)
+        reopened.reroll(3, 10, 20, 302)
+        self.assertEqual(set(reopened.winners(3)), first)
+
+    def test_migration_keeps_older_entries_and_avoids_empty_reroll(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        legacy = EventStore(db)
+        legacy.save_voice_winner(1, 10, 20, [41], 41, 100)
+        legacy.set_result(1, 60)
+        with db:
+            db.execute('DROP INDEX giveaway_reroll_parent')
+            db.execute('ALTER TABLE giveaway_events DROP COLUMN rerolled_from')
+        store = EventStore(db)
+        with self.assertRaisesRegex(ValueError, '참가자가 없습니다'):
+            store.reroll(2, 10, 20, 101)
+        self.assertEqual(store.winner_event(None, 60, 41), (1, 20))
+
 
 class EventFeatureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_reroll_announces_and_dms_the_replacement(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        replacement = NS(send=AsyncMock(return_value=NS(id=90)))
+        channel = NS(send=AsyncMock(return_value=NS(id=80)))
+        bot = NS(add_view=lambda _: None, get_channel=lambda _: channel, get_user=lambda _: replacement)
+        feature = EventFeature(bot, db)
+        feature.store.save_voice_winner(1, 10, 20, [41, 42], 41, 100)
+        feature.store.set_result(1, 60)
+        interaction = NS(id=2, guild_id=10, channel_id=20, response=NS(defer=AsyncMock()),
+                         followup=NS(send=AsyncMock()))
+        await feature.reroll(interaction)
+        self.assertEqual(channel.send.await_args.args[0], '리롤 결과\n<@42>가 당첨되었습니다!')
+        replacement.send.assert_awaited_once()
+        self.assertEqual(feature.store.winner_event(None, 90, 42), (2, 20))
+        self.assertIsNone(feature.store.winner_event(None, 60, 41))
+
     async def test_voice_draw_announces_winner_and_returns_dm_submission_to_origin(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)

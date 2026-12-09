@@ -36,13 +36,19 @@ class EventStore:
                 id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
                 lobby_id INTEGER NOT NULL UNIQUE, closes_at REAL NOT NULL, winner_count INTEGER NOT NULL,
                 drawn INTEGER NOT NULL DEFAULT 0, result_id INTEGER UNIQUE,
-                voice_draw INTEGER NOT NULL DEFAULT 0, notice_id INTEGER);
+                voice_draw INTEGER NOT NULL DEFAULT 0, notice_id INTEGER, rerolled_from INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS giveaway_one_open ON giveaway_events(guild_id, channel_id)
                 WHERE drawn=0;
             CREATE TABLE IF NOT EXISTS giveaway_entries (
                 event_id INTEGER NOT NULL, user_id INTEGER NOT NULL, won INTEGER NOT NULL DEFAULT 0,
                 submission_id INTEGER, PRIMARY KEY(event_id, user_id));
         ''')
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(giveaway_events)')}
+            if 'rerolled_from' not in columns:
+                db.execute('ALTER TABLE giveaway_events ADD COLUMN rerolled_from INTEGER')
+            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS giveaway_reroll_parent ON giveaway_events(rerolled_from)')
 
     def open_event(self, event_id, guild_id, channel_id, lobby_id, closes_at, winner_count):
         with self.db:
@@ -58,15 +64,47 @@ class EventStore:
         ).fetchone()
         return row[0] if row else None
 
-    def save_voice_winner(self, event_id, guild_id, channel_id, user_id, now):
+    def save_voice_winner(self, event_id, guild_id, channel_id, candidates, winner, now):
         with self.db:
             self.db.execute('''
                 INSERT INTO giveaway_events
                     (id,guild_id,channel_id,lobby_id,closes_at,winner_count,drawn,voice_draw)
                 VALUES (?,?,?,?,?,1,1,1)
             ''', (event_id, guild_id, channel_id, event_id, now))
-            self.db.execute(
-                'INSERT INTO giveaway_entries (event_id,user_id,won) VALUES (?,?,1)', (event_id, user_id),
+            self.db.executemany(
+                'INSERT INTO giveaway_entries (event_id,user_id,won) VALUES (?,?,?)',
+                [(event_id, user_id, user_id == winner) for user_id in candidates],
+            )
+
+    def reroll(self, event_id, guild_id, channel_id, now):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            previous = self.db.execute('''
+                SELECT id,winner_count,voice_draw,drawn,result_id FROM giveaway_events
+                WHERE guild_id=? AND channel_id=? ORDER BY id DESC LIMIT 1
+            ''', (guild_id, channel_id)).fetchone()
+            if previous is None:
+                raise ValueError('이 채널에 다시 추첨할 기록이 없습니다.')
+            prior_id, count, voice_draw, drawn, result_id = previous
+            if not drawn:
+                raise ValueError('아직 참가 접수 중입니다. 즉시 추첨하려면 /이벤트종료를 사용해 주세요.')
+            if result_id is None:
+                raise ValueError('직전 추첨 결과가 아직 게시되지 않았습니다.')
+            entries = self.db.execute(
+                'SELECT user_id,won FROM giveaway_entries WHERE event_id=?', (prior_id,),
+            ).fetchall()
+            eligible = [user_id for user_id, won in entries if not won]
+            if not eligible:
+                raise ValueError('직전 당첨자를 제외하면 다시 뽑을 참가자가 없습니다.')
+            winners = set(DRAW_RANDOM.sample(eligible, min(count, len(eligible))))
+            self.db.execute('''
+                INSERT INTO giveaway_events
+                    (id,guild_id,channel_id,lobby_id,closes_at,winner_count,drawn,voice_draw,rerolled_from)
+                VALUES (?,?,?,?,?,?,1,?,?)
+            ''', (event_id, guild_id, channel_id, event_id, now, count, voice_draw, prior_id))
+            self.db.executemany(
+                'INSERT INTO giveaway_entries (event_id,user_id,won) VALUES (?,?,?)',
+                [(event_id, user_id, user_id in winners) for user_id, _ in entries],
             )
 
     def join(self, guild_id, lobby_id, user_id, now):
@@ -124,7 +162,7 @@ class EventStore:
 
     def result(self, event_id):
         return self.db.execute(
-            '''SELECT channel_id,lobby_id,voice_draw,notice_id FROM giveaway_events
+            '''SELECT channel_id,lobby_id,voice_draw,notice_id,rerolled_from FROM giveaway_events
                WHERE id=? AND drawn=1 AND result_id IS NULL''',
             (event_id,),
         ).fetchone()
@@ -147,6 +185,7 @@ class EventStore:
             SELECT e.id,e.channel_id FROM giveaway_events AS e JOIN giveaway_entries AS a ON e.id=a.event_id
             WHERE (e.guild_id=? OR (? IS NULL AND e.voice_draw=1))
                 AND e.result_id=? AND a.user_id=? AND a.won=1 AND a.submission_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM giveaway_events AS r WHERE r.rerolled_from=e.id)
         ''', (guild_id, guild_id, result_id, user_id)).fetchone()
         return row
 
@@ -247,7 +286,7 @@ class EventFeature:
         await interaction.followup.send(notice, ephemeral=True)
 
     async def draw_voice(self, interaction, voice_channel):
-        members = [member for member in voice_channel.members if not member.bot]
+        members = [member.id for member in voice_channel.members if not member.bot]
         if not members:
             await interaction.response.send_message('통화방에 추첨할 멤버가 없습니다.', ephemeral=True)
             return
@@ -255,17 +294,32 @@ class EventFeature:
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             self.store.save_voice_winner(
-                interaction.id, interaction.guild_id, interaction.channel_id, winner.id, time.time(),
+                interaction.id, interaction.guild_id, interaction.channel_id, members, winner, time.time(),
             )
             announced = await self.announce(interaction.id)
         notice = '통화방 추첨을 완료했습니다.' if announced else '추첨했습니다. 결과 안내는 잠시 후 다시 시도합니다.'
         await interaction.followup.send(notice, ephemeral=True)
 
-    async def announce_voice(self, event_id, channel_id, notice_id, user_id):
+    async def reroll(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            try:
+                self.store.reroll(interaction.id, interaction.guild_id, interaction.channel_id, time.time())
+            except ValueError as error:
+                await interaction.followup.send(str(error), ephemeral=True)
+                return
+            announced = await self.announce(interaction.id)
+        notice = '다시 추첨했습니다.' if announced else '다시 추첨했습니다. 결과 공지는 잠시 후 다시 시도합니다.'
+        await interaction.followup.send(notice, ephemeral=True)
+
+    async def announce_voice(self, event_id, channel_id, notice_id, user_id, *, reroll):
         channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+        result_text = f'<@{user_id}>가 당첨되었습니다!'
+        if reroll:
+            result_text = '리롤 결과\n' + result_text
         if notice_id is None:
             notice = await channel.send(
-                f'<@{user_id}>가 당첨되었습니다!',
+                result_text,
                 allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=user_id)],
                                                          everyone=False, roles=False, replied_user=False),
                 nonce=str(event_id),
@@ -281,7 +335,7 @@ class EventFeature:
             result_id = message.id
         except (discord.Forbidden, discord.NotFound):
             await channel.get_partial_message(notice_id).edit(
-                content=f'<@{user_id}>가 당첨되었습니다!\nDM을 보낼 수 없어 아래 버튼으로 내용을 작성할 수 있습니다.',
+                content=f'{result_text}\nDM을 보낼 수 없어 아래 버튼으로 내용을 작성할 수 있습니다.',
                 view=WinnerView(self), allowed_mentions=NO_MENTIONS,
             )
             result_id = notice_id
@@ -291,18 +345,20 @@ class EventFeature:
         result = self.store.result(event_id)
         if result is None:
             return True
-        channel_id, lobby_id, voice_draw, notice_id = result
+        channel_id, lobby_id, voice_draw, notice_id, previous_id = result
+        reroll = previous_id is not None
         winners = self.store.winners(event_id)
         if voice_draw:
             try:
-                await self.announce_voice(event_id, channel_id, notice_id, winners[0])
+                await self.announce_voice(event_id, channel_id, notice_id, winners[0], reroll=reroll)
             except discord.HTTPException:
                 LOG.warning('Could not announce voice draw %s', event_id, exc_info=True)
                 return False
             return True
         mentions = ' '.join(f'<@{user_id}>' for user_id in winners)
         description = '당첨자는 아래 버튼을 눌러 내용을 입력하세요.' if winners else '참가자가 없습니다.'
-        embed = discord.Embed(title='추첨 결과', description=description, colour=0x2ECC71 if winners else 0x95A5A6)
+        embed = discord.Embed(title='리롤 결과' if reroll else '추첨 결과', description=description,
+                              colour=0x2ECC71 if winners else 0x95A5A6)
         try:
             channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
             message = await channel.send(
@@ -315,6 +371,8 @@ class EventFeature:
             LOG.warning('Could not announce giveaway %s', event_id, exc_info=True)
             return False
         self.store.set_result(event_id, message.id)
+        if reroll:
+            return True
         self.lobby_minutes.pop(event_id, None)
         try:
             opened_at = int(discord.utils.snowflake_time(event_id).timestamp())
@@ -396,3 +454,8 @@ def register(bot):
     @app_commands.describe(통화방='추첨 대상 통화방')
     async def draw_voice(interaction: discord.Interaction, 통화방: discord.VoiceChannel):
         await bot.events.draw_voice(interaction, 통화방)
+
+    @bot.tree.command(name='리롤', description='이 채널의 최신 추첨에서 직전 당첨자를 제외하고 다시 뽑습니다.')
+    @app_commands.guild_only()
+    async def reroll(interaction: discord.Interaction):
+        await bot.events.reroll(interaction)
