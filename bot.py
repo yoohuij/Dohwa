@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
 from events import EventFeature, register as register_events
+from chat_lock import register as register_chat_lock
 from nickname_reset import register as register_nickname_reset
 from server_compare import register as register_server_compare
 from profile_card import ProfileStore, register as register_profile
@@ -258,6 +259,7 @@ async def sync_permissions(interaction: discord.Interaction):
 
 register_away(bot)
 register_events(bot)
+register_chat_lock(bot)
 register_profile(bot)
 register_nickname_reset(bot)
 register_server_compare(bot)
