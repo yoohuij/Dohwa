@@ -9,6 +9,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
+from events import EventFeature, register as register_events
 from nickname_reset import register as register_nickname_reset
 from server_compare import register as register_server_compare
 from profile_card import ProfileStore, register as register_profile
@@ -63,6 +64,7 @@ class DohwaBot(discord.Client):
         super().__init__(intents=intents)
         self.mafia = None
         self.away = None
+        self.events = None
         self.activity_tracker = None
         self.profile_store = None
         self.owner_id = None
@@ -75,6 +77,7 @@ class DohwaBot(discord.Client):
         info = await self.application_info()
         self.owner_id = info.team.owner_id if info.team else info.owner.id
         self.away = AwayFeature(self)
+        self.events = EventFeature(self, self.activity_tracker.store.db)
         await self.mafia.setup()
         await self.tree.sync()
 
@@ -107,6 +110,9 @@ class DohwaBot(discord.Client):
     async def close(self):
         if self.mafia:
             await self.mafia.close()
+        if self.events:
+            self.events.close()
+            self.events = None
         if self.away:
             self.away.close()
             self.away = None
@@ -119,6 +125,7 @@ class DohwaBot(discord.Client):
     async def on_ready(self):
         await self.activity_tracker.ready()
         self.away.start()
+        self.events.start()
         logging.getLogger("dohwa").info("도화 로그인 완료: %s (%s)", self.user, self.user.id)
 
 
@@ -250,6 +257,7 @@ async def sync_permissions(interaction: discord.Interaction):
 
 
 register_away(bot)
+register_events(bot)
 register_profile(bot)
 register_nickname_reset(bot)
 register_server_compare(bot)

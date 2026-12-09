@@ -206,6 +206,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(db.close)
         self.bot = DohwaBot()
         self.bot.owner_id = 5
+        self.bot.mafia = N(test_admin=lambda interaction: False)
         self.bot.profile_store = ProfileStore(db)
         for category, role_id in [('서버장', 10), ('총관리자', 20), ('단속팀', 30), ('단속팀장', 40)]:
             self.bot.profile_store.assign(1, category, role_id)
@@ -215,7 +216,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_command_access_for_each_registered_command(self):
         public = {'정보', '외활요청', '인증'}
         permits = {'외활권 부여', '외활권 회수', '외활확인'}
-        owner_only = {'테스터', '테스트시작', '테스트종료'}
+        owner_only = {'테스터', '테스트시작', '테스트종료', '부활'}
         for user_id, roles, allowed in [
             (5, (), None),
             (6, (40, 10), None),
