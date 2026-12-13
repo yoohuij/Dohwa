@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from summon_setup import ConfirmSetup, rebuild
+from summon_setup import ConfirmSetup, check_server, rebuild
 
 
 class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
@@ -17,17 +17,23 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         self.guild.features = []
         self.guild.me = SimpleNamespace(guild_permissions=discord.Permissions.all(), top_role=SimpleNamespace(id=99))
         self.guild.fetch_channels.return_value = []
-        self.guild.fetch_roles.return_value = [SimpleNamespace(id=99, position=8)]
+        self.guild.me.top_role.is_default = lambda: False
+        self.guild.me.top_role.managed = True
+        self.guild.me.top_role.position = 8
+        self.guild.me.top_role.permissions = discord.Permissions.all()
+        self.guild.me.roles = [self.guild.me.top_role]
+        self.guild.fetch_roles.return_value = self.guild.me.roles
         self.created = [MagicMock() for _ in range(4)]
         self.guild.create_role.side_effect = self.created
         self.logs = AsyncMock()
-        self.progress = {"deleted": 0}
+        self.progress = {"deleted": 0, "roles_deleted": 0}
         self.category = MagicMock(spec=discord.CategoryChannel)
         self.text = MagicMock(spec=discord.TextChannel)
         self.channels = [self.category, self.text]
 
     async def run_setup(self):
-        await rebuild(self.guild, self.channels, self.logs, "test", self.progress)
+        await rebuild(self.guild, self.channels, self.logs, "test", self.progress,
+                      check_server(self.guild, self.guild.roles))
 
     async def test_delete_before_creation_and_permissions(self):
         actions = MagicMock()
@@ -61,29 +67,33 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.guild.edit_role_positions.await_args.kwargs["positions"],
                          dict(zip(self.created, [7, 6, 5, 4])))
 
-    async def test_upgrade_old_display_role(self):
-        role = MagicMock(spec=discord.Role)
-        role.name = "정점"
-        role.managed = role.hoist = False
-        role.__ge__.return_value = False
-        role.permissions = discord.Permissions(administrator=True)
-        role.colour = discord.Colour(0x000CFF)
-        self.guild.roles = [role]
+    async def test_reset_deletes_only_manageable_roles(self):
+        roles = [MagicMock(spec=discord.Role) for _ in range(5)]
+        for role in roles:
+            role.is_default.return_value = False
+            role.managed = False
+            role.__lt__.return_value = True
+        roles[0].is_default.return_value = True
+        roles[1].managed = True
+        roles[2].__lt__.return_value = False
+        roles[3].name = "🔒"
+        roles[4].name = "기존 역할"
+        self.guild.roles = roles
         await self.run_setup()
-        role.edit.assert_awaited_once_with(permissions=discord.Permissions.none(), hoist=True, reason="test")
+        for role in roles[:3]:
+            role.delete.assert_not_awaited()
+        for role in roles[3:]:
+            role.delete.assert_awaited_once_with(reason="test")
+        self.assertEqual(self.progress["roles_deleted"], 2)
+        self.assertEqual(self.guild.create_role.await_count, 4)
 
-    async def test_no_elevation_of_existing_lock_role(self):
-        role = MagicMock(spec=discord.Role)
-        role.name = "🔒"
-        role.managed = False
-        role.__ge__.return_value = False
-        role.permissions = discord.Permissions.none()
-        role.colour = discord.Colour.default()
-        self.guild.roles = [role]
-        with self.assertRaises(ValueError):
-            await self.run_setup()
-        self.text.delete.assert_not_awaited()
-        role.edit.assert_not_awaited()
+    async def test_empty_server_skips_deletion(self):
+        self.channels = []
+        await self.run_setup()
+        self.assertEqual(self.progress["deleted"], 0)
+        self.assertEqual(self.progress["roles_deleted"], 0)
+        self.assertEqual(self.guild.create_category.await_count, 5)
+        self.assertEqual(self.guild.create_role.await_count, 4)
 
     async def test_leftover_stops_creation(self):
         self.guild.fetch_channels.return_value = [self.text]

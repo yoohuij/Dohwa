@@ -11,36 +11,42 @@ ROLES = (("🔒", 0), ("정점", 0x000CFF), ("관리자", 0xFF9900), ("부관리
 ADMIN_ROLES = {"🔒", "부관리자"}
 
 
-def check_server(guild):
+def check_server(guild, roles):
     if not guild.me.guild_permissions.administrator:
         raise ValueError("도화봇에 관리자 권한이 필요합니다.")
     if "COMMUNITY" in guild.features:
         raise ValueError("커뮤니티 필수 채널은 삭제할 수 없습니다. 커뮤니티 기능을 먼저 해제해 주세요.")
-    existing = {}
-    for name, colour in ROLES:
-        matches = [role for role in guild.roles if role.name == name]
-        if not matches:
-            continue
-        role = matches[0]
-        # Accept the previous setup's admin-only roles, but never elevate an unrelated role.
-        allowed = (ADMIN.value,) if name in ADMIN_ROLES else (0, ADMIN.value)
-        if (len(matches) > 1 or role.managed or role >= guild.me.top_role
-                or role.permissions.value not in allowed or role.colour.value != colour):
-            raise ValueError(f"기존 ‘{name}’ 역할과 충돌합니다. 해당 역할 이름을 먼저 변경해 주세요.")
-        existing[name] = role
-    if len(guild.roles) + len(ROLES) - len(existing) > 250:
+    top = guild.me.top_role
+    targets = [role for role in roles if not role.is_default() and not role.managed and role < top]
+    if len(roles) - len(targets) + len(ROLES) > 250:
         raise ValueError("소집 역할을 만들 공간이 부족합니다.")
-    return existing
+    if targets and not any(role.permissions.administrator for role in guild.me.roles if role not in targets):
+        raise ValueError("역할 삭제 시 도화봇이 권한을 잃습니다. 봇 전용 역할에 관리자 권한을 먼저 설정해 주세요.")
+    return targets
 
 
-async def rebuild(guild, channels, logs, reason, progress):
-    roles = check_server(guild)
+async def rebuild(guild, channels, logs, reason, progress, targets):
     progress["stage"] = "기존 채널 삭제"
     for channel in sorted(channels, key=lambda c: isinstance(c, discord.CategoryChannel)):
-        await channel.delete(reason=reason)
-        progress["deleted"] += 1
+        try:
+            await channel.delete(reason=reason)
+        except discord.NotFound as exc:
+            if exc.code != 10003:
+                raise
+        else:
+            progress["deleted"] += 1
     if await guild.fetch_channels():
         raise ValueError("서버에 남아 있는 채널이 있어 생성을 중단했습니다.")
+
+    progress["stage"] = "기존 역할 삭제"
+    for role in targets:
+        try:
+            await role.delete(reason=reason)
+        except discord.NotFound as exc:
+            if exc.code != 10011:
+                raise
+        else:
+            progress["roles_deleted"] += 1
 
     progress["stage"] = "시스템 메시지 끄기"
     await guild.edit(system_channel=None, system_channel_flags=discord.SystemChannelFlags(), reason=reason)
@@ -70,16 +76,14 @@ async def rebuild(guild, channels, logs, reason, progress):
             )
 
     progress["stage"] = "소집 역할 설정"
+    roles = {}
     for name, colour in ROLES:
         permissions = ADMIN if name in ADMIN_ROLES else discord.Permissions.none()
         hoist = name != "🔒"
-        if name not in roles:
-            roles[name] = await guild.create_role(
-                name=name, colour=discord.Colour(colour), hoist=hoist,
-                permissions=permissions, reason=reason,
-            )
-        elif roles[name].permissions != permissions or roles[name].hoist != hoist:
-            roles[name] = await roles[name].edit(permissions=permissions, hoist=hoist, reason=reason)
+        roles[name] = await guild.create_role(
+            name=name, colour=discord.Colour(colour), hoist=hoist,
+            permissions=permissions, reason=reason,
+        )
 
     # Creation shifts existing positions. Fetch the current hierarchy before ordering.
     current = await guild.fetch_roles()
@@ -88,18 +92,19 @@ async def rebuild(guild, channels, logs, reason, progress):
     await guild.edit_role_positions(positions=positions, reason=reason)
 
 
-class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제 확인"):
+class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 채널 및 역할 삭제 확인"):
 
     def __init__(self, bot, logs, guild, user_id, channels, lock):
         super().__init__(timeout=120)
         self.bot, self.logs, self.guild_id = bot, logs, guild.id
         self.user_id, self.lock = user_id, lock
         self.channel_ids = {c.id for c in channels}
+        self.role_ids = {role.id for role in check_server(guild, guild.roles)}
         self.phrase = f"삭제 {str(guild.id)[-6:]}"
         self.confirmation = discord.ui.TextInput(placeholder=self.phrase, max_length=40)
         self.add_item(discord.ui.Label(
-            text=f"{guild.name[:18]} · {len(channels)}개 영구 삭제",
-            description=f"모든 채널과 대화는 복구할 수 없습니다. 계속하려면 ‘{self.phrase}’ 입력",
+            text=f"{guild.name[:15]} · 채널 {len(channels)}개, 역할 {len(self.role_ids)}개",
+            description=f"채널·대화·역할과 역할 배정이 영구 삭제됩니다. 계속하려면 ‘{self.phrase}’ 입력",
             component=self.confirmation,
         ))
 
@@ -115,12 +120,14 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
             return
         async with self.lock:
             await interaction.response.defer(ephemeral=True)
-            progress = {"stage": "사전 확인", "deleted": 0}
+            progress = {"stage": "사전 확인", "deleted": 0, "roles_deleted": 0}
             try:
                 channels = await guild.fetch_channels()
-                if self.channel_ids != {c.id for c in channels}:
+                if any(c.id not in self.channel_ids for c in channels):
                     raise ValueError("채널 목록이 바뀌었습니다. 다시 확인해 주세요.")
-                check_server(guild)
+                targets = check_server(guild, await guild.fetch_roles())
+                if any(role.id not in self.role_ids for role in targets):
+                    raise ValueError("삭제할 역할이 추가됐습니다. 다시 확인해 주세요.")
                 owner = self.bot.get_user(self.bot.owner_id) or await self.bot.fetch_user(self.bot.owner_id)
                 inbox = await owner.create_dm()
                 await interaction.edit_original_response(content="소집세팅 시작 · 결과는 도화봇 소유자에게 DM으로 전송합니다.")
@@ -129,12 +136,12 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
                 await interaction.edit_original_response(content=message)
                 return
             try:
-                await rebuild(guild, channels, self.logs, f"소집세팅 실행자 {self.user_id}", progress)
-                result = f"{guild.name} 소집세팅 완료 · 기존 채널 및 카테고리 {len(channels)}개 삭제"
+                await rebuild(guild, channels, self.logs, f"소집세팅 실행자 {self.user_id}", progress, targets)
+                result = f"{guild.name} 소집세팅 완료 · 기존 채널 및 카테고리 {progress['deleted']}개, 역할 {progress['roles_deleted']}개 삭제"
             except Exception as exc:
                 LOG.exception("소집세팅 중단 guild=%s", guild.id)
                 result = (f"{guild.name} · {progress['stage']} 중단 · {progress['deleted']}/{len(channels)}개 삭제됨. "
-                          f"이미 삭제된 채널은 복구할 수 없습니다. {str(exc)[:300]}")
+                          f"역할 {progress['roles_deleted']}개 삭제. 삭제된 항목은 복구할 수 없습니다. {str(exc)[:300]}")
             try:
                 await inbox.send(result, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
@@ -144,12 +151,12 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
 def register(bot, logs):
     locks = {}
 
-    @bot.tree.command(name="소집세팅", description="모든 채널과 대화를 영구 삭제한 뒤 소집 서버와 역할을 설정합니다.")
+    @bot.tree.command(name="소집세팅", description="채널·대화와 삭제 가능한 역할을 영구 삭제한 뒤 소집 서버와 역할을 설정합니다.")
     @app_commands.guild_only()
     async def setup(interaction: discord.Interaction):
         guild = interaction.guild
         try:
-            check_server(guild)
+            check_server(guild, guild.roles)
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
