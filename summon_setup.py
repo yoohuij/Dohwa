@@ -6,7 +6,9 @@ from discord import app_commands
 
 LOG = logging.getLogger(__name__)
 LAYOUT = (("상단배너", "일반홍보"), ("중요", "공지"), ("일반", "채팅"), ("소집", "소집채팅"))
-ROLES = (("정점", 0x000CFF), ("관리자", 0xFF9900))
+ADMIN = discord.Permissions(administrator=True)
+ROLES = (("🔒", 0), ("정점", 0x000CFF), ("관리자", 0xFF9900), ("부관리자", 0xFF0000))
+ADMIN_ROLES = {"🔒", "부관리자"}
 
 
 def check_server(guild):
@@ -20,12 +22,14 @@ def check_server(guild):
         if not matches:
             continue
         role = matches[0]
+        # Accept the previous setup's admin-only roles, but never elevate an unrelated role.
+        allowed = (ADMIN.value,) if name in ADMIN_ROLES else (0, ADMIN.value)
         if (len(matches) > 1 or role.managed or role >= guild.me.top_role
-                or not role.permissions.administrator or role.colour.value != colour):
+                or role.permissions.value not in allowed or role.colour.value != colour):
             raise ValueError(f"기존 ‘{name}’ 역할과 충돌합니다. 해당 역할 이름을 먼저 변경해 주세요.")
         existing[name] = role
     if len(guild.roles) + len(ROLES) - len(existing) > 250:
-        raise ValueError("새 관리자 역할을 만들 공간이 부족합니다.")
+        raise ValueError("소집 역할을 만들 공간이 부족합니다.")
     return existing
 
 
@@ -65,14 +69,23 @@ async def rebuild(guild, channels, logs, reason, progress):
                 "소집", category=category, overwrites={guild.default_role: voice}, reason=reason,
             )
 
-    progress["stage"] = "관리자 역할 설정"
+    progress["stage"] = "소집 역할 설정"
     for name, colour in ROLES:
+        permissions = ADMIN if name in ADMIN_ROLES else discord.Permissions.none()
+        hoist = name != "🔒"
         if name not in roles:
             roles[name] = await guild.create_role(
-                name=name, colour=discord.Colour(colour),
-                permissions=discord.Permissions(administrator=True), reason=reason,
+                name=name, colour=discord.Colour(colour), hoist=hoist,
+                permissions=permissions, reason=reason,
             )
-    await guild.edit_role_positions(positions={roles["정점"]: 2, roles["관리자"]: 1}, reason=reason)
+        elif roles[name].permissions != permissions or roles[name].hoist != hoist:
+            roles[name] = await roles[name].edit(permissions=permissions, hoist=hoist, reason=reason)
+
+    # Creation shifts existing positions. Fetch the current hierarchy before ordering.
+    current = await guild.fetch_roles()
+    top = next(role.position for role in current if role.id == guild.me.top_role.id)
+    positions = {roles[name]: top - offset for offset, (name, _) in enumerate(ROLES, 1)}
+    await guild.edit_role_positions(positions=positions, reason=reason)
 
 
 class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제 확인"):
@@ -131,7 +144,7 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
 def register(bot, logs):
     locks = {}
 
-    @bot.tree.command(name="소집세팅", description="모든 채널과 대화를 영구 삭제한 뒤 소집 서버와 관리자 역할을 설정합니다.")
+    @bot.tree.command(name="소집세팅", description="모든 채널과 대화를 영구 삭제한 뒤 소집 서버와 역할을 설정합니다.")
     @app_commands.guild_only()
     async def setup(interaction: discord.Interaction):
         guild = interaction.guild

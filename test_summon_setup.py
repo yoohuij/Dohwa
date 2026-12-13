@@ -15,9 +15,11 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         self.guild.name = "도화"
         self.guild.roles = []
         self.guild.features = []
-        self.guild.me = SimpleNamespace(guild_permissions=discord.Permissions.all())
+        self.guild.me = SimpleNamespace(guild_permissions=discord.Permissions.all(), top_role=SimpleNamespace(id=99))
         self.guild.fetch_channels.return_value = []
-        self.guild.create_role.side_effect = [MagicMock(), MagicMock()]
+        self.guild.fetch_roles.return_value = [SimpleNamespace(id=99, position=8)]
+        self.created = [MagicMock() for _ in range(4)]
+        self.guild.create_role.side_effect = self.created
         self.logs = AsyncMock()
         self.progress = {"deleted": 0}
         self.category = MagicMock(spec=discord.CategoryChannel)
@@ -53,8 +55,35 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(voice.kwargs["overwrites"][self.guild.default_role].speak, False)
         roles = self.guild.create_role.await_args_list
         self.assertEqual([(c.kwargs["name"], c.kwargs["colour"].value) for c in roles],
-                         [("정점", 0x000CFF), ("관리자", 0xFF9900)])
-        self.assertTrue(all(c.kwargs["permissions"].administrator for c in roles))
+                         [("🔒", 0), ("정점", 0x000CFF), ("관리자", 0xFF9900), ("부관리자", 0xFF0000)])
+        self.assertEqual([c.kwargs["permissions"].value for c in roles], [8, 0, 0, 8])
+        self.assertEqual([c.kwargs["hoist"] for c in roles], [False, True, True, True])
+        self.assertEqual(self.guild.edit_role_positions.await_args.kwargs["positions"],
+                         dict(zip(self.created, [7, 6, 5, 4])))
+
+    async def test_upgrade_old_display_role(self):
+        role = MagicMock(spec=discord.Role)
+        role.name = "정점"
+        role.managed = role.hoist = False
+        role.__ge__.return_value = False
+        role.permissions = discord.Permissions(administrator=True)
+        role.colour = discord.Colour(0x000CFF)
+        self.guild.roles = [role]
+        await self.run_setup()
+        role.edit.assert_awaited_once_with(permissions=discord.Permissions.none(), hoist=True, reason="test")
+
+    async def test_no_elevation_of_existing_lock_role(self):
+        role = MagicMock(spec=discord.Role)
+        role.name = "🔒"
+        role.managed = False
+        role.__ge__.return_value = False
+        role.permissions = discord.Permissions.none()
+        role.colour = discord.Colour.default()
+        self.guild.roles = [role]
+        with self.assertRaises(ValueError):
+            await self.run_setup()
+        self.text.delete.assert_not_awaited()
+        role.edit.assert_not_awaited()
 
     async def test_leftover_stops_creation(self):
         self.guild.fetch_channels.return_value = [self.text]
