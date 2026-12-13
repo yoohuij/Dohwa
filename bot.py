@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from activity import ActivityTracker, format_activity_time
 from away import AwayFeature, register as register_away
 from events import EventFeature, register as register_events
+from summon_setup import register as register_summon_setup
 from chat_lock import register as register_chat_lock
 from nickname_reset import register as register_nickname_reset
 from server_compare import register as register_server_compare
@@ -273,6 +274,7 @@ def database():
 
 import settings_panel
 settings_panel_feature = settings_panel.install(bot, {'database': database, 'is_suspended': lambda user_id: False})
+register_summon_setup(bot, settings_panel_feature.member_logs)
 
 
 def main():
