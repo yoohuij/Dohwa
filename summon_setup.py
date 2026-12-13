@@ -119,7 +119,7 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 채널 및 역할 �
             await interaction.response.send_message("이미 소집세팅이 진행 중입니다.", ephemeral=True)
             return
         async with self.lock:
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
             progress = {"stage": "사전 확인", "deleted": 0, "roles_deleted": 0}
             try:
                 channels = await guild.fetch_channels()
@@ -130,11 +130,19 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 채널 및 역할 �
                     raise ValueError("삭제할 역할이 추가됐습니다. 다시 확인해 주세요.")
                 owner = self.bot.get_user(self.bot.owner_id) or await self.bot.fetch_user(self.bot.owner_id)
                 inbox = await owner.create_dm()
-                await interaction.edit_original_response(content="소집세팅 시작 · 결과는 도화봇 소유자에게 DM으로 전송합니다.")
             except (ValueError, discord.HTTPException) as exc:
                 message = str(exc) if isinstance(exc, ValueError) else "채널 조회와 결과 안내용 DM 수신 설정을 확인해 주세요."
-                await interaction.edit_original_response(content=message)
+                try:
+                    await interaction.followup.send(message, ephemeral=True)
+                except discord.HTTPException:
+                    LOG.warning("소집세팅 사전 확인 결과 전송 실패 guild=%s", guild.id, exc_info=True)
                 return
+            try:
+                await interaction.delete_original_response()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                LOG.warning("소집세팅 임시 응답 정리 실패 guild=%s", guild.id, exc_info=True)
             try:
                 await rebuild(guild, channels, self.logs, f"소집세팅 실행자 {self.user_id}", progress, targets)
                 result = f"{guild.name} 소집세팅 완료 · 기존 채널 및 카테고리 {progress['deleted']}개, 역할 {progress['roles_deleted']}개 삭제"
