@@ -40,18 +40,25 @@ async def rebuild(guild, channels, logs, reason, progress):
 
     progress["stage"] = "시스템 메시지 끄기"
     await guild.edit(system_channel=None, system_channel_flags=discord.SystemChannelFlags(), reason=reason)
-    progress["stage"] = "입퇴장 로그 생성"
-    await logs.create_channels(guild, fresh=True)
+    progress["stage"] = "카테고리 및 권한 설정"
+    log_category = await guild.create_category("입퇴장로그", position=0, reason=reason)
+    categories = {}
     readonly = discord.PermissionOverwrite(
         view_channel=True, send_messages=False, send_messages_in_threads=False,
         create_public_threads=False, create_private_threads=False,
     )
     writable = discord.PermissionOverwrite(view_channel=True, send_messages=True)
-    for position, (name, text_name) in enumerate(LAYOUT, start=1):
+    for position, (name, _) in enumerate(LAYOUT, start=1):
         progress["stage"] = f"{name} 생성"
         permissions = {guild.default_role: readonly if position <= 2 else writable}
-        category = await guild.create_category(name, position=position, overwrites=permissions, reason=reason)
-        await guild.create_text_channel(text_name, category=category, overwrites=permissions, reason=reason)
+        categories[name] = await guild.create_category(name, position=position, overwrites=permissions, reason=reason)
+
+    progress["stage"] = "입퇴장 로그 생성"
+    await logs.create_channels(guild, new_category=log_category)
+    for name, text_name in LAYOUT:
+        progress["stage"] = f"{text_name} 생성"
+        category = categories[name]
+        await guild.create_text_channel(text_name, category=category, reason=reason)
         if name == "소집":
             voice = discord.PermissionOverwrite(view_channel=True, connect=True, speak=False)
             await guild.create_voice_channel(
@@ -101,7 +108,9 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
                 if self.channel_ids != {c.id for c in channels}:
                     raise ValueError("채널 목록이 바뀌었습니다. 다시 확인해 주세요.")
                 check_server(guild)
-                await interaction.user.send(f"{guild.name} 소집세팅을 시작합니다. 완료 결과는 이곳에 알려드릴게요.")
+                owner = self.bot.get_user(self.bot.owner_id) or await self.bot.fetch_user(self.bot.owner_id)
+                inbox = await owner.create_dm()
+                await interaction.edit_original_response(content="소집세팅 시작 · 결과는 도화봇 소유자에게 DM으로 전송합니다.")
             except (ValueError, discord.HTTPException) as exc:
                 message = str(exc) if isinstance(exc, ValueError) else "채널 조회와 결과 안내용 DM 수신 설정을 확인해 주세요."
                 await interaction.edit_original_response(content=message)
@@ -114,7 +123,7 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 모든 채널 삭제
                 result = (f"{guild.name} · {progress['stage']} 중단 · {progress['deleted']}/{len(channels)}개 삭제됨. "
                           f"이미 삭제된 채널은 복구할 수 없습니다. {str(exc)[:300]}")
             try:
-                await interaction.user.send(result, allowed_mentions=discord.AllowedMentions.none())
+                await inbox.send(result, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOG.warning("소집세팅 결과 DM 실패 %s", result)
 

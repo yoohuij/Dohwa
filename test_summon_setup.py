@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -35,18 +36,19 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         actions.attach_mock(self.logs.create_channels, "logs")
         actions.attach_mock(self.guild.create_category, "create")
         await self.run_setup()
-        self.assertEqual([c[0] for c in actions.mock_calls][:6],
-                         ["text", "category", "verify", "system", "logs", "create"])
+        self.assertEqual([c[0] for c in actions.mock_calls][:10],
+                         ["text", "category", "verify", "system", *(["create"] * 5), "logs"])
         self.assertFalse(any(value for _, value in self.guild.edit.await_args.kwargs["system_channel_flags"]))
         self.assertIsNone(self.guild.edit.await_args.kwargs["system_channel"])
-        self.logs.create_channels.assert_awaited_once_with(self.guild, fresh=True)
+        self.logs.create_channels.assert_awaited_once_with(self.guild, new_category=self.guild.create_category.return_value)
         categories = self.guild.create_category.await_args_list
-        self.assertEqual([c.args[0] for c in categories], ["상단배너", "중요", "일반", "소집"])
+        self.assertEqual([c.args[0] for c in categories], ["입퇴장로그", "상단배너", "중요", "일반", "소집"])
         texts = self.guild.create_text_channel.await_args_list
         self.assertEqual([c.args[0] for c in texts], ["일반홍보", "공지", "채팅", "소집채팅"])
-        for group in (categories, texts):
-            self.assertEqual([c.kwargs["overwrites"][self.guild.default_role].send_messages for c in group],
-                             [False, False, True, True])
+        self.assertEqual([c.kwargs["overwrites"][self.guild.default_role].send_messages for c in categories[1:]],
+                         [False, False, True, True])
+        for channel in texts:
+            self.assertNotIn("overwrites", channel.kwargs)
         voice = self.guild.create_voice_channel.await_args
         self.assertIs(voice.kwargs["overwrites"][self.guild.default_role].speak, False)
         roles = self.guild.create_role.await_args_list
@@ -75,3 +77,19 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
         await modal.on_submit(interaction)
         self.guild.fetch_channels.assert_not_awaited()
         self.text.delete.assert_not_awaited()
+
+    async def test_completion_goes_to_bot_owner_after_role_order(self):
+        bot = MagicMock(owner_id=987)
+        inbox = AsyncMock()
+        bot.get_user.return_value.create_dm = AsyncMock(return_value=inbox)
+        interaction = SimpleNamespace(guild=self.guild, user=SimpleNamespace(id=123),
+                                      response=AsyncMock(), edit_original_response=AsyncMock())
+        modal = ConfirmSetup(bot, self.logs, self.guild, 123, [], asyncio.Lock())
+        modal.confirmation._value = modal.phrase
+        actions = MagicMock()
+        actions.attach_mock(self.guild.edit_role_positions, "order")
+        actions.attach_mock(inbox.send, "notify")
+        await modal.on_submit(interaction)
+        bot.get_user.assert_called_once_with(987)
+        self.assertEqual([c[0] for c in actions.mock_calls], ["order", "notify"])
+        self.assertIn("완료", inbox.send.await_args.args[0])

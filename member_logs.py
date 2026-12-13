@@ -44,16 +44,16 @@ class MemberLogs:
             row = db.execute('SELECT join_channel,leave_channel FROM member_log_settings WHERE guild_id=?', (guild_id,)).fetchone()
         return row or (None, None)
 
-    async def create_channels(self, guild, *, fresh=False):
+    async def create_channels(self, guild, *, new_category=None):
         async with self.setup_locks.setdefault(guild.id, asyncio.Lock()):
             if not guild.me.guild_permissions.manage_channels:
                 raise ValueError('봇의 채널 관리 권한이 필요합니다.')
-            categories = [] if fresh else [c for c in guild.categories if c.name == '입퇴장로그']
+            categories = [new_category] if new_category is not None else [c for c in guild.categories if c.name == '입퇴장로그']
             if len(categories) > 1:
                 raise ValueError('입퇴장로그 카테고리가 여러 개 있습니다. 하나만 남기거나 이름을 구분해 주세요.')
             category = categories[0] if categories else await guild.create_category('입퇴장로그', reason='입퇴장 로그 자동 설정')
             await category.edit(position=0, reason='입퇴장 로그 카테고리 맨 위 배치')
-            saved = (None, None) if fresh else self.settings(guild.id)
+            saved = (None, None) if new_category is not None else self.settings(guild.id)
             channels = []
             for index, name in enumerate(('╭『📥』ㆍ입장로그', '╰『📤』ㆍ퇴장로그')):
                 matches = [c for c in category.text_channels if c.name == name]
