@@ -127,7 +127,8 @@ class SummonSetupTests(unittest.IsolatedAsyncioTestCase):
                                           SimpleNamespace(status=404, reason="Not Found"),
                                           {"code": 10008, "message": "Unknown Message"})))
         modal = ConfirmSetup(bot, self.logs, self.guild, 123, [], asyncio.Lock())
-        modal.confirmation._value = modal.phrase
+        self.assertEqual(modal.confirmation.placeholder, "확인")
+        modal.confirmation._value = "확인"
         actions = MagicMock()
         actions.attach_mock(self.guild.edit_role_positions, "order")
         actions.attach_mock(inbox.send, "notify")

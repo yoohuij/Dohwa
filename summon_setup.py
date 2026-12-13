@@ -100,7 +100,7 @@ class ConfirmSetup(discord.ui.Modal, title="소집세팅 · 채널 및 역할 �
         self.user_id, self.lock = user_id, lock
         self.channel_ids = {c.id for c in channels}
         self.role_ids = {role.id for role in check_server(guild, guild.roles)}
-        self.phrase = f"삭제 {str(guild.id)[-6:]}"
+        self.phrase = "확인"
         self.confirmation = discord.ui.TextInput(placeholder=self.phrase, max_length=40)
         self.add_item(discord.ui.Label(
             text=f"{guild.name[:15]} · 채널 {len(channels)}개, 역할 {len(self.role_ids)}개",
