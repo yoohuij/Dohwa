@@ -162,3 +162,66 @@ class EventFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel.send.await_args.kwargs['embed'].description, '<@41>\n첫 줄\n둘째 줄')
         await feature.submit(interaction, 1, 60, 41, '중복 제출')
         self.assertEqual(channel.send.await_count, 2)
+
+
+class CancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import discord
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.message = NS(edit=AsyncMock(), delete=AsyncMock())
+        self.channel = NS(send=AsyncMock(), get_partial_message=lambda _: self.message)
+        self.bot = NS(add_view=lambda _: None, get_channel=lambda _: self.channel, owner_id=99)
+        self.feature = EventFeature(self.bot, self.db)
+        self.store = self.feature.store
+        self.store.open_event(1, 10, 20, 30, 100, 1)
+        self.store.join(10, 30, 40, 50)
+        self.not_found = lambda code: discord.NotFound(NS(status=404, reason='Not Found'), {'code': code})
+
+    async def test_restart_with_deleted_channel(self):
+        self.store.draw(1)
+        self.bot.get_channel = lambda _: None
+        self.bot.fetch_channel = AsyncMock(side_effect=self.not_found(10003))
+        await self.feature.worker()
+        await self.feature.worker()
+        self.bot.fetch_channel.assert_awaited_once()
+        self.assertEqual(EventStore(self.db).ready_events(200), [])
+        self.assertEqual(self.store.entry_count(1), 0)
+
+    async def test_deleted_lobby_before_announcement(self):
+        self.message.edit.side_effect = self.not_found(10008)
+        await self.feature.worker()
+        self.channel.send.assert_not_awaited()
+        self.assertEqual(self.store.pending(), [])
+        self.assertEqual(self.store.winners(1), [])
+
+    async def test_channel_and_bulk_message_events(self):
+        await self.feature.removed(20, {31, 32})
+        self.assertEqual(self.store.open_id(10, 20), 1)
+        await self.feature.removed(20, {30, 31})
+        self.assertIsNone(self.store.open_id(10, 20))
+        self.store.open_event(2, 10, 20, 32, 200, 1)
+        await self.feature.removed(20)
+        self.assertEqual(self.store.pending(), [])
+
+    async def test_global_delete_limits_to_confirmed_pending_events(self):
+        self.store.open_event(2, 11, 21, 31, 100, 1)
+        self.store.draw(2)
+        self.store.open_event(3, 12, 22, 32, 100, 1)
+        ids = {row[0] for row in self.store.pending()}
+        self.store.draw(3)
+        self.store.set_result(3, 80)
+        self.store.open_event(4, 13, 23, 33, 100, 1)
+        self.assertEqual(await self.feature.delete_pending(ids), (2, 0))
+        self.assertEqual(self.message.delete.await_count, 2)
+        self.channel.send.assert_not_awaited()
+        self.assertEqual(self.store.entry_count(1), 0)
+        self.assertEqual(self.store.open_id(13, 23), 4)
+        self.assertEqual(self.db.execute('SELECT result_id FROM giveaway_events WHERE id=3').fetchone(), (80,))
+
+    async def test_permission_failure_keeps_event(self):
+        import discord
+        self.message.edit.side_effect = discord.Forbidden(NS(status=403, reason='Forbidden'), 'blocked')
+        with self.assertLogs('events', level='WARNING'):
+            await self.feature.worker()
+        self.assertEqual(self.store.ready_events(200), [1])

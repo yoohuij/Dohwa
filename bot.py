@@ -27,7 +27,7 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return True
             await interaction.response.send_message("마피아 테스트 중 소유자 또는 테스터 역할만 사용할 수 있습니다.", ephemeral=True)
             return False
-        if command in ("테스트시작", "테스트종료", "테스터"):
+        if command in ("이벤트삭제", "테스트시작", "테스트종료", "테스터"):
             if interaction.guild_id is not None and interaction.user.id == bot.owner_id:
                 return True
             await interaction.response.send_message("도화 소유자만 서버에서 사용할 수 있습니다.", ephemeral=True)
@@ -123,6 +123,22 @@ class DohwaBot(discord.Client):
             self.activity_tracker = None
         self.profile_store = None
         await super().close()
+
+    async def on_guild_channel_delete(self, channel):
+        if self.events:
+            await self.events.removed(channel.id)
+
+    async def on_raw_thread_delete(self, payload):
+        if self.events:
+            await self.events.removed(payload.thread_id)
+
+    async def on_raw_message_delete(self, payload):
+        if self.events:
+            await self.events.removed(payload.channel_id, {payload.message_id})
+
+    async def on_raw_bulk_message_delete(self, payload):
+        if self.events:
+            await self.events.removed(payload.channel_id, payload.message_ids)
 
     async def on_ready(self):
         await self.activity_tracker.ready()

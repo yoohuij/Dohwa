@@ -139,6 +139,24 @@ class EventStore:
             )
             self.db.execute('UPDATE giveaway_events SET drawn=1 WHERE id=?', (event_id,))
 
+    def pending(self, channel_id=None):
+        query = """SELECT id, guild_id, channel_id,
+                   CASE WHEN voice_draw=0 AND rerolled_from IS NULL THEN lobby_id ELSE notice_id END
+                   FROM giveaway_events WHERE result_id IS NULL"""
+        if channel_id is None:
+            return self.db.execute(query).fetchall()
+        return self.db.execute(query + ' AND channel_id=?', (channel_id,)).fetchall()
+
+    def cancel(self, ids):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            for event_id in ids:
+                deleted = self.db.execute(
+                    'DELETE FROM giveaway_events WHERE id=? AND result_id IS NULL', (event_id,),
+                )
+                if deleted.rowcount:
+                    self.db.execute('DELETE FROM giveaway_entries WHERE event_id=?', (event_id,))
+
     def ready_events(self, now):
         return [row[0] for row in self.db.execute(
             'SELECT id FROM giveaway_events WHERE result_id IS NULL AND (drawn=1 OR closes_at<=?)', (now,),
@@ -245,6 +263,26 @@ class WinnerView(discord.ui.View):
         await interaction.response.send_modal(Submission(self.feature, entry[0], interaction.message.id, user_id))
 
 
+class DeleteEvents(discord.ui.View):
+    def __init__(self, feature, rows):
+        super().__init__(timeout=60)
+        self.feature = feature
+        self.ids = {row[0] for row in rows}
+
+    @discord.ui.button(label='모든 서버의 이벤트 삭제', style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if interaction.user.id != self.feature.bot.owner_id:
+            await interaction.response.send_message('도화 소유자만 삭제할 수 있습니다.', ephemeral=True)
+            return
+        await interaction.response.defer()
+        self.stop()
+        count, failed = await self.feature.delete_pending(self.ids)
+        text = f'당첨 발표 없이 이벤트 {count}개를 삭제했습니다.'
+        if failed:
+            text += f' 기존 게시물 {failed}개는 지우지 못했습니다. 참가 버튼은 작동하지 않습니다.'
+        await interaction.edit_original_response(content=text, view=None)
+
+
 class EventFeature:
     def __init__(self, bot, db):
         self.bot = bot
@@ -253,6 +291,42 @@ class EventFeature:
         self.lobby_minutes = {}
         bot.add_view(EntryView(self))
         bot.add_view(WinnerView(self))
+
+    def cancel(self, ids):
+        if not ids:
+            return
+        self.store.cancel(ids)
+        for event_id in ids:
+            self.lobby_minutes.pop(event_id, None)
+
+    async def removed(self, channel_id, messages=None):
+        async with self.lock:
+            self.cancel([event_id for event_id, _, _, message_id in self.store.pending(channel_id)
+                         if messages is None or message_id in messages])
+
+    async def delete_pending(self, ids):
+        async with self.lock:
+            rows = [row for row in self.store.pending() if row[0] in ids]
+            self.cancel([row[0] for row in rows])
+        failed = 0
+        for _, _, channel_id, message_id in rows:
+            if message_id is None:
+                continue
+            try:
+                channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                await channel.get_partial_message(message_id).delete()
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
+                failed += 1
+        return len(rows), failed
+
+    def missing(self, event_id, error):
+        if isinstance(error, discord.NotFound) and error.code in (10003, 10008):
+            self.cancel([event_id])
+            LOG.info('Deleted channel or message, cancelled giveaway %s', event_id)
+            return True
+        return False
 
     async def open(self, interaction, count, minutes):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -282,6 +356,9 @@ class EventFeature:
                 return
             self.store.draw(event_id)
             announced = await self.announce(event_id)
+        if announced is None:
+            await interaction.followup.send('채널 또는 메시지가 삭제되어 추첨을 취소했습니다.', ephemeral=True)
+            return
         notice = '참가를 마감하고 추첨했습니다.' if announced else '추첨했습니다. 결과 공지는 잠시 후 다시 시도합니다.'
         await interaction.followup.send(notice, ephemeral=True)
 
@@ -297,6 +374,9 @@ class EventFeature:
                 interaction.id, interaction.guild_id, interaction.channel_id, members, winner, time.time(),
             )
             announced = await self.announce(interaction.id)
+        if announced is None:
+            await interaction.followup.send('채널 또는 메시지가 삭제되어 추첨을 취소했습니다.', ephemeral=True)
+            return
         notice = '통화방 추첨을 완료했습니다.' if announced else '추첨했습니다. 결과 안내는 잠시 후 다시 시도합니다.'
         await interaction.followup.send(notice, ephemeral=True)
 
@@ -309,6 +389,9 @@ class EventFeature:
                 await interaction.followup.send(str(error), ephemeral=True)
                 return
             announced = await self.announce(interaction.id)
+        if announced is None:
+            await interaction.followup.send('채널 또는 메시지가 삭제되어 추첨을 취소했습니다.', ephemeral=True)
+            return
         notice = '다시 추첨했습니다.' if announced else '다시 추첨했습니다. 결과 공지는 잠시 후 다시 시도합니다.'
         await interaction.followup.send(notice, ephemeral=True)
 
@@ -326,6 +409,8 @@ class EventFeature:
             )
             notice_id = notice.id
             self.store.set_notice(event_id, notice_id)
+        else:
+            await channel.fetch_message(notice_id)
         try:
             user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
             message = await user.send(
@@ -351,7 +436,9 @@ class EventFeature:
         if voice_draw:
             try:
                 await self.announce_voice(event_id, channel_id, notice_id, winners[0], reroll=reroll)
-            except discord.HTTPException:
+            except discord.HTTPException as error:
+                if self.missing(event_id, error):
+                    return None
                 LOG.warning('Could not announce voice draw %s', event_id, exc_info=True)
                 return False
             return True
@@ -361,25 +448,23 @@ class EventFeature:
                               colour=0x2ECC71 if winners else 0x95A5A6)
         try:
             channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+            if not reroll:
+                opened_at = int(discord.utils.snowflake_time(event_id).timestamp())
+                closed = entry_embed(opened_at, 0, self.store.entry_count(event_id))
+                await channel.get_partial_message(lobby_id).edit(embed=closed, view=None)
             message = await channel.send(
                 content=mentions or None, embed=embed, view=WinnerView(self) if winners else None,
                 allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=user_id) for user_id in winners],
                                                          everyone=False, roles=False, replied_user=False),
                 nonce=str(event_id),
             )
-        except discord.HTTPException:
+        except discord.HTTPException as error:
+            if self.missing(event_id, error):
+                return None
             LOG.warning('Could not announce giveaway %s', event_id, exc_info=True)
             return False
         self.store.set_result(event_id, message.id)
-        if reroll:
-            return True
         self.lobby_minutes.pop(event_id, None)
-        try:
-            opened_at = int(discord.utils.snowflake_time(event_id).timestamp())
-            embed = entry_embed(opened_at, 0, self.store.entry_count(event_id))
-            await channel.get_partial_message(lobby_id).edit(embed=embed, view=None)
-        except discord.HTTPException:
-            LOG.warning('Could not remove entry button for giveaway %s', event_id, exc_info=True)
         return True
 
     async def refresh_lobby(self, lobby, *, force=False):
@@ -392,7 +477,9 @@ class EventFeature:
             opened_at = int(discord.utils.snowflake_time(event_id).timestamp())
             embed = entry_embed(opened_at, minutes, self.store.entry_count(event_id))
             await channel.get_partial_message(lobby_id).edit(embed=embed)
-        except discord.HTTPException:
+        except discord.HTTPException as error:
+            if self.missing(event_id, error):
+                return None
             LOG.warning('Could not refresh giveaway %s', event_id, exc_info=True)
         self.lobby_minutes[event_id] = minutes
 
@@ -443,6 +530,20 @@ def register(bot):
     async def open_event(interaction: discord.Interaction, 인원수: app_commands.Range[int, 1, 50],
                          분: app_commands.Range[int, 1, 10080]):
         await bot.events.open(interaction, 인원수, 분)
+
+    @bot.tree.command(name='이벤트삭제', description='도화 소유자가 모든 서버의 진행 중인 이벤트를 추첨 없이 삭제합니다.')
+    @app_commands.guild_only()
+    async def delete_events(interaction: discord.Interaction):
+        rows = bot.events.store.pending()
+        if not rows:
+            await interaction.response.send_message('진행 중인 이벤트가 없습니다.', ephemeral=True)
+            return
+        servers = len({row[1] for row in rows})
+        await interaction.response.send_message(
+            f'전체 {servers}개 서버에서 접수 중이거나 발표 대기 중인 이벤트 {len(rows)}개와 참가 기록을 삭제할까요? '
+            '당첨자를 발표하지 않습니다. 60초 안에 확인해 주세요.',
+            view=DeleteEvents(bot.events, rows), ephemeral=True,
+        )
 
     @bot.tree.command(name='이벤트종료', description='이 채널의 이벤트 참가를 마감하고 지금 추첨합니다.')
     @app_commands.guild_only()
