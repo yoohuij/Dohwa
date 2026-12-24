@@ -274,6 +274,43 @@ async def sync_permissions(interaction: discord.Interaction):
         bot.syncing_guilds.discard(guild.id)
 
 
+@bot.tree.command(name="아봉", description="선택한 음성 채널에 현재 접속한 멤버 모두를 서버 음소거합니다.")
+@app_commands.guild_only()
+@app_commands.describe(통방="서버 음소거를 적용할 음성 채널")
+async def mute_voice_channel(interaction: discord.Interaction, 통방: discord.VoiceChannel):
+    if 통방.guild.id != interaction.guild_id or not 통방.permissions_for(interaction.guild.me).mute_members:
+        await interaction.response.send_message("해당 통방에서 봇에게 멤버 음소거 권한이 필요합니다.", ephemeral=True)
+        return
+
+    members = [member for member in 통방.members if not member.bot]
+    if not members:
+        await interaction.response.send_message("해당 통방에 음소거할 사람이 없습니다.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    muted = already_muted = left = failed = 0
+    reason = f"/아봉 실행자 {interaction.user.id} · 통방 {통방.id}"
+    for member in members:
+        voice = member.voice
+        if not voice or voice.channel != 통방:
+            left += 1
+        elif voice.mute:
+            already_muted += 1
+        else:
+            try:
+                await member.edit(mute=True, reason=reason)
+                muted += 1
+            except discord.HTTPException as exc:
+                if exc.code == 40032:
+                    left += 1
+                else:
+                    failed += 1
+
+    await interaction.edit_original_response(
+        content=f"🔇 {통방.mention} 서버 음소거 {muted}명 · 이미 음소거 {already_muted}명 · 이동/퇴장 {left}명 · 실패 {failed}명"
+    )
+
+
 register_away(bot)
 register_events(bot)
 register_chat_lock(bot)
