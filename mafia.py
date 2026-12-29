@@ -520,7 +520,7 @@ def begin_night(guild_id, assignments, alive, names=None):
     calculate_game_rules(len(assignments))
     state = {"id": uuid4().hex, "phase": "night", "assignments": {str(k): v for k, v in assignments.items()},
              "alive": list(alive), "names": {str(k): v for k, v in (names or {}).items()},
-             "mafia": [], "police": [], "doctors": {}}
+             "mafia": [], "kill_votes": {}, "police": [], "doctors": {}}
     save_night(guild_id, state)
     return state
 
@@ -542,12 +542,73 @@ def action_limit(state, kind):
 
 
 def selected_targets(state, kind, user_id):
+    if kind == "mafia" and "kill_votes" in state:
+        return state["kill_votes"].get(str(user_id), [])
     if kind == "doctor":
         target = state["doctors"].get(str(user_id))
         return [] if target is None else [target]
     return list(state[kind])
 
 
+
+
+def kill_ballots(state):
+    alive = set(state["alive"])
+    return {uid: sorted(alive.intersection(state.get("kill_votes", {}).get(str(uid), [])))
+            for uid in sorted(alive)
+            if state["assignments"].get(str(uid)) == "mafia" or test_admin(state, uid)}
+
+
+def kill_groups(state):
+    counts = {}
+    for choices in kill_ballots(state).values():
+        for uid in choices:
+            counts[uid] = counts.get(uid, 0) + 1
+    groups = {}
+    for uid, count in counts.items():
+        groups.setdefault(count, []).append(uid)
+    return [groups[count] for count in sorted(groups, reverse=True)]
+
+
+def resolve_kills(state):
+    if "kill_votes" not in state:
+        return set(state["mafia"]) & set(state["alive"])
+    remaining = action_limit(state, "mafia")
+    chosen = set()
+    for group in kill_groups(state):
+        if len(group) > remaining:
+            chosen.update(random.sample(group, remaining))
+            break
+        chosen.update(group)
+        remaining -= len(group)
+        if not remaining:
+            break
+    return chosen
+
+
+async def show_kill_votes(interaction, state):
+    ballots = kill_ballots(state)
+    if len(ballots) < 2:
+        return
+    room_id = load_room_ids(interaction.guild_id).get("mafia")
+    if not room_id or interaction.channel_id != room_id:
+        return
+    rows = [f"<@{uid}> → " + (", ".join(f"<@{t}>" for t in choices) or "미선택")
+            for uid, choices in ballots.items()]
+    rows.append("득표순으로 결정하며 동점이면 밤 종료 시 무작위로 선정합니다.")
+    card = discord.Embed(title="살인 대상 합의", description="\n".join(rows)[:4096], color=0xB71C1C)
+    try:
+        if state.get("kill_board"):
+            try:
+                await interaction.channel.get_partial_message(state["kill_board"]).edit(embed=card)
+                return
+            except discord.NotFound:
+                pass
+        message = await interaction.channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+        state["kill_board"] = message.id
+        save_night(interaction.guild_id, state)
+    except discord.HTTPException:
+        logging.exception("마피아 합의 표시 실패")
 
 
 class ActionModal(discord.ui.Modal):
@@ -565,7 +626,7 @@ class ActionModal(discord.ui.Modal):
             placeholder="대상을 선택해 주세요", min_values=0, max_values=min(limit, len(self.page_ids)), required=False,
             options=[discord.SelectOption(label=state["names"].get(str(uid), str(uid))[:100], value=str(uid),
                                           description=f"참가자 ID: {uid}", default=uid in selected) for uid in self.page_ids[:25]])
-        self.add_item(discord.ui.Label(text=f"대상 선택 · {'본인' if kind == 'doctor' else '팀 전체'} 최대 {limit}명",
+        self.add_item(discord.ui.Label(text=f"대상 선택 · {'팀 전체' if kind == 'police' else '본인'} 최대 {limit}명",
                                       description=("제출 즉시 조사되며 오늘 밤 다시 제출할 수 없습니다." if kind == "police" else "밤 마감 전 다시 제출하면 선택을 변경할 수 있습니다."), component=self.selection))
 
         self.selections = [self.selection]
@@ -612,11 +673,13 @@ class ActionModal(discord.ui.Modal):
                         state["doctors"].pop(str(self.owner_id), None)
                     targets = chosen
                 else:
-                    targets = (set(state[self.kind]) - set(self.page_ids)) | chosen
+                    targets = (set(selected_targets(state, self.kind, self.owner_id)) - set(self.page_ids)) | chosen
                     if len(targets) > action_limit(state, self.kind):
                         raise ValueError("다른 페이지의 선택을 포함해 팀의 행동 가능 인원을 초과했습니다.")
-                    state[self.kind] = sorted(targets)
+                    state.setdefault("kill_votes", {})[str(self.owner_id)] = sorted(targets)
                 save_night(interaction.guild_id, state)
+                if self.kind == "mafia":
+                    await show_kill_votes(interaction, state)
             if self.kind == "police":
                 entries = [{"user_id": uid, "name": state["names"].get(str(uid), str(uid)),
                             "is_mafia": state["assignments"].get(str(uid)) == "mafia"} for uid in sorted(targets)]
@@ -635,8 +698,9 @@ class ActionModal(discord.ui.Modal):
 
 
 class ActionPages(discord.ui.View):
-    def __init__(self, kind, owner_id):
+    def __init__(self, kind, owner_id, vote_id=None):
         super().__init__(timeout=300)
+        self.vote_id = vote_id
         self.kind, self.owner_id, self.page = kind, owner_id, 0
 
     async def interaction_check(self, interaction):
@@ -648,7 +712,10 @@ class ActionPages(discord.ui.View):
     async def move(self, interaction, direction):
         state = load_night(interaction.guild_id)
         try:
-            validate_action(state, self.owner_id, self.kind)
+            if self.vote_id is not None:
+                validate_vote(state, self.owner_id, self.vote_id)
+            else:
+                validate_action(state, self.owner_id, self.kind)
             count = max(1, (len(state["alive"]) + 24) // 25)
             self.page = (self.page + direction) % count
             await interaction.response.edit_message(content=f"참가자 목록 {self.page + 1}/{count} 페이지 · 선택 창 열기를 눌러 주세요.", view=self)
@@ -661,6 +728,14 @@ class ActionPages(discord.ui.View):
 
     @discord.ui.button(label="선택 창 열기", style=discord.ButtonStyle.primary)
     async def open_page(self, interaction, button):
+        if self.vote_id is not None:
+            try:
+                state = load_night(interaction.guild_id)
+                validate_vote(state, self.owner_id, self.vote_id)
+                await interaction.response.send_modal(LiveVoteModal(state, self.owner_id, self.page))
+            except ValueError as error:
+                await interaction.response.send_message(str(error), ephemeral=True)
+            return
         await open_action_modal(interaction, self.kind, self.page)
 
     @discord.ui.button(label="다음")
@@ -875,10 +950,18 @@ def validate_vote(state, voter, vote_id=None):
 
 
 class LiveVoteModal(discord.ui.Modal, title="투표"):
-    def __init__(self, state, owner):
+    def __init__(self, state, owner, page=0):
         super().__init__()
         self.owner, self.vote_id = owner, state["vote_id"]
-        self.pick = discord.ui.UserSelect(min_values=1, max_values=1)
+        self.candidates = sorted(state["alive"])[page * 25:(page + 1) * 25]
+        if not self.candidates:
+            raise ValueError("생존자 명단이 변경되었습니다. 투표창을 다시 열어 주세요.")
+        self.pick = discord.ui.Select(options=[
+            discord.SelectOption(label=state["names"].get(str(uid), str(uid))[:100],
+                                 value=str(uid), description=f"참가자 ID: {uid}",
+                                 default=state["votes"].get(str(owner)) == uid)
+            for uid in self.candidates
+        ])
         self.add_item(discord.ui.Label(text="생존 참가자 한 명을 선택하세요", component=self.pick))
 
     async def on_submit(self, interaction):
@@ -889,8 +972,8 @@ class LiveVoteModal(discord.ui.Modal, title="투표"):
                 validate_vote(state, interaction.user.id, self.vote_id)
                 if interaction.user.id != self.owner:
                     raise ValueError("본인의 투표창만 사용할 수 있습니다.")
-                target = self.pick.values[0].id
-                if target not in state["alive"]:
+                target = int(self.pick.values[0])
+                if target not in self.candidates or target not in state["alive"]:
                     raise ValueError("생존 참가자를 선택해 주세요.")
                 state["votes"][str(self.owner)] = target
                 save_night(interaction.guild_id, state)
@@ -910,6 +993,12 @@ class LiveVoteView(discord.ui.View):
             validate_vote(state, interaction.user.id)
             if interaction.channel_id != get_main_channel_id(interaction.guild_id) or interaction.message.id != state["vote_message_id"]:
                 raise ValueError("현재 메인방의 투표 버튼을 사용해 주세요.")
+            if len(state["alive"]) > 25:
+                pages = math.ceil(len(state["alive"]) / 25)
+                await interaction.response.send_message(
+                    f"생존자 목록 1/{pages} 페이지 · 선택 창 열기를 눌러 주세요.",
+                    view=ActionPages("vote", interaction.user.id, state["vote_id"]), ephemeral=True)
+                return
             await interaction.response.send_modal(LiveVoteModal(state, interaction.user.id))
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
@@ -1280,7 +1369,7 @@ async def finish_recruitment(guild_id):
 
 
 async def start_night_locked(guild_id, state, announcement=None):
-    state.update(phase="night_preparing", id=uuid4().hex, mafia=[], police=[], doctors={}, police_submitted=False, morning_results_posted=False)
+    state.update(phase="night_preparing", id=uuid4().hex, mafia=[], kill_votes={}, kill_board=None, police=[], doctors={}, police_submitted=False, morning_results_posted=False)
     state.pop("defense_backup", None)
     state["night_announcement"] = announcement
     save_night(guild_id, state)
@@ -1312,7 +1401,7 @@ async def finish_night(guild_id):
             return
         if state["phase"] == "night":
             actions = NightActions(rules_for_state(state),
-                {int(k): v for k, v in state["assignments"].items()}, set(state["alive"]), set(state["mafia"]),
+                {int(k): v for k, v in state["assignments"].items()}, set(state["alive"]), resolve_kills(state),
                 {int(k): v for k, v in state["doctors"].items()})
             result = actions.resolve()
             state["treatment_targets"] = sorted(result.saved | result.treated_without_attack)
@@ -1901,6 +1990,11 @@ def mark_ghost(state, user_id, reason):
     ghosts.setdefault(str(user_id), reason)
     state["alive"] = [uid for uid in state.get("alive", []) if uid != user_id]
     state["mafia"] = [uid for uid in state.get("mafia", []) if uid != user_id]
+    if "kill_votes" in state:
+        state["kill_votes"].pop(str(user_id), None)
+        for choices in state["kill_votes"].values():
+            if user_id in choices:
+                choices.remove(user_id)
     state["doctors"] = {uid: target for uid, target in state.get("doctors", {}).items() if int(uid) != user_id and target != user_id}
     state["votes"] = {uid: target for uid, target in state.get("votes", {}).items() if int(uid) != user_id and target != user_id}
     state.get("execution_votes", {}).pop(str(user_id), None)
@@ -2476,7 +2570,7 @@ async def test_phase(interaction, target):
             state.update(id=uuid4().hex,test_access_pending=True)
             if target == "meeting" and state["phase"] == "night":
                 assignments = {int(uid):("doctor" if role == "tester" and uid in state["doctors"] else role) for uid,role in state["assignments"].items()}
-                result = NightActions(rules_for_state(state),assignments,set(state["alive"]),set(state["mafia"]),{int(k):v for k,v in state["doctors"].items()}).resolve()
+                result = NightActions(rules_for_state(state),assignments,set(state["alive"]),resolve_kills(state),{int(k):v for k,v in state["doctors"].items()}).resolve()
                 state["test_last_result"] = {"killed":sorted(result.killed),"saved":sorted(result.saved)}
                 for uid in result.killed:
                     mark_ghost(state,uid,"밤 사망")
@@ -2485,7 +2579,7 @@ async def test_phase(interaction, target):
                 state["ghosts"] = {}
             state["phase"] = target
             if target == "night":
-                state.update(mafia=[],police=[],doctors={},police_submitted=False)
+                state.update(mafia=[],kill_votes={},kill_board=None,police=[],doctors={},police_submitted=False)
             if target == "meeting":
                 state["meeting_deadline"] = time.time()+MEETING_SECONDS
             if target == "voting":
@@ -2539,7 +2633,7 @@ class TestRoleModal(discord.ui.Modal, title="테스트 역할 선택"):
                 if self.owner not in state["alive"]:
                     state["alive"].append(self.owner)
                 state["ghosts"].pop(str(self.owner),None)
-                state.update(id=uuid4().hex,mafia=[],police=[],doctors={},police_submitted=False,test_access_pending=True)
+                state.update(id=uuid4().hex,mafia=[],kill_votes={},kill_board=None,police=[],doctors={},police_submitted=False,test_access_pending=True)
                 save_night(interaction.guild_id,state)
                 await set_test_access(interaction.guild,state)
             await interaction.followup.send(f"{ROLES[role].name} 역할로 변경했습니다. 밤 행동 선택은 초기화됩니다.",ephemeral=True)
