@@ -1293,12 +1293,14 @@ async def complete_night_start_locked(guild_id, state):
     notice = state.get("night_announcement")
     if notice:
         if notice[0] == "투표 사망":
-            await send_event(channel, "투표 사망", f"<@{notice[1]}>")
+            notice_message = await send_event(channel, "투표 사망", f"<@{notice[1]}>")
         else:
             await channel.send(notice[1])
-            await send_event(channel, "밤")
+            notice_message = await send_event(channel, "밤")
     else:
-        await send_event(channel, "밤", view=MyRoleView())
+        notice_message = await send_event(channel, "밤", view=MyRoleView())
+    state["night_message_id"] = notice_message.id
+    state["night_heading"] = "" if notice and notice[0] == "투표 사망" else "# 밤이 되었습니다"
     state.update(phase="night", deadline=time.time() + NIGHT_SECONDS)
     save_night(guild_id, state)
 
@@ -1351,7 +1353,9 @@ async def start_meeting_locked(guild_id, state):
     await set_game_access(channel.guild, state)
     state["meeting_deadline"] = time.time() + MEETING_SECONDS
     save_night(guild_id, state)
-    await channel.send("회의가 시작되었습니다. 회의 시간은 3분입니다.")
+    message = await channel.send(phase_status(state))
+    state["meeting_message_id"] = message.id
+    save_night(guild_id, state)
 
 
 async def start_meeting(guild_id):
@@ -1386,7 +1390,8 @@ async def finish_vote(guild_id):
                 return
             state.update(phase="defense_preparing", speaker_id=leaders[0])
             save_night(guild_id, state)
-        await send_event(channel, "최후의 반론", f"<@{state['speaker_id']}>")
+        message = await send_event(channel, "최후의 반론", f"<@{state['speaker_id']}>")
+        state["defense_message_id"] = message.id
         state["phase"] = "defense"
         await set_game_access(channel.guild, state)
         state["deadline"] = time.time() + DEFENSE_SECONDS
@@ -1511,7 +1516,80 @@ async def tick_game(guild_id):
                 await reset_game_locked(guild_id, state)
 
 
+STATUS_PHASES = {
+    "night": ("밤", "night_message_id"),
+    "meeting": ("회의", "meeting_message_id"),
+    "voting": ("지목 투표", "vote_message_id"),
+    "defense": ("최후의 반론", "defense_message_id"),
+    "execution_vote": ("처형 찬반", "execution_message_id"),
+}
+
+
+def phase_status(state):
+    phase = state["phase"]
+    label = STATUS_PHASES[phase][0]
+    alive = set(state["alive"])
+    rows = []
+    if phase in ("voting", "execution_vote"):
+        execution = phase == "execution_vote"
+        counts = {"yes": 0, "no": 0} if execution else {}
+        for voter, choice in state.get("execution_votes" if execution else "votes", {}).items():
+            if int(voter) in alive and choice in (counts if execution else alive):
+                counts[choice] = counts.get(choice, 0) + 1
+        total = sum(counts.values())
+        label += f" · {total}/{len(alive)}명 참여"
+        if execution:
+            yes = round(10 * counts["yes"] / total) if total else 0
+            bars = [("찬성", counts["yes"], yes), ("반대", counts["no"], 10 - yes if total else 0)]
+        else:
+            bars = [(f"<@{uid}>", count, max(1, round(10 * count / len(alive))))
+                    for uid, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+        for name, count, filled in bars[:30]:
+            rows.append(f"{name}  `{'█' * filled}{'░' * (10 - filled)}` {count}표")
+        if len(bars) > 30:
+            rows.append(f"외 {len(bars) - 30}명")
+    line = f"**{label}**"
+    if not state.get("test_mode"):
+        end = math.ceil(state["meeting_deadline" if phase == "meeting" else "deadline"])
+        line += f"  ⏱ <t:{end}:R> 종료 · <t:{end}:T>"
+    if phase == "night" and state.get("night_heading"):
+        line = state["night_heading"] + "\n" + line
+    return "\n".join([line, *rows])
+
+
+async def status_clock(guild_id):
+    previous = None
+    while not bot.is_closed():
+        try:
+            state = load_night(guild_id) or {}
+            phase = state.get("phase")
+            if phase in STATUS_PHASES and not state.get("test_ending") and not game_stop_requested(guild_id):
+                mid = state.get(STATUS_PHASES[phase][1])
+                if mid and (not state.get("test_mode") or phase in ("voting", "execution_vote")):
+                    content = phase_status(state)
+                    if previous != (mid, content):
+                        channel = await main_room(guild_id)
+                        try:
+                            await channel.get_partial_message(mid).edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+                        except (discord.NotFound, discord.Forbidden):
+                            pass
+                        previous = (mid, content)
+        except Exception:
+            logging.exception("마피아 진행 표시 갱신 실패: %s", guild_id)
+            await asyncio.sleep(4)
+        await asyncio.sleep(1)
+
+
 async def guild_clock(guild_id):
+    display = asyncio.create_task(status_clock(guild_id))
+    try:
+        await run_game_clock(guild_id)
+    finally:
+        display.cancel()
+        await asyncio.gather(display, return_exceptions=True)
+
+
+async def run_game_clock(guild_id):
     while not bot.is_closed():
         try:
             await tick_game(guild_id)
@@ -2411,6 +2489,7 @@ async def test_phase(interaction, target):
             if target == "meeting":
                 state["meeting_deadline"] = time.time()+MEETING_SECONDS
             if target == "voting":
+                state.pop("vote_message_id", None)
                 state.update(votes={},vote_id=uuid4().hex)
             if target == "defense":
                 leaders = vote_leaders(state)
