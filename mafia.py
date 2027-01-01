@@ -1554,13 +1554,39 @@ def result_cards(state, winner):
         yield card
 
 
+def victory_rows(guild_id, state):
+    players = sorted(state["assignments"].items(), key=lambda item: list(ROLES).index(item[1]))
+    with closing(checklist_connection()) as connection:
+        photos = dict(connection.execute("SELECT uid, photo FROM mafia_portraits WHERE guild_id=? AND game_id=?",
+                                         (guild_id, state.get("game_id"))))
+    return [(role, ROLES[role].name, state.get("names", {}).get(uid, uid), photos.get(int(uid))) for uid, role in players]
+
+
+async def send_victory(channel, guild_id, state, winner):
+    try:
+        from mafia_board import render_victory
+        rows = victory_rows(guild_id, state)
+        pages = math.ceil(len(rows) / 9)
+        for page in range(state.get("result_pages_sent", 0), pages):
+            group = rows[page*9:page*9+9]
+            image = await asyncio.to_thread(render_victory, winner, group, page, pages)
+            summary = " · ".join(f"{name} - {label}" for _, label, name, _ in group)
+            with closing(discord.File(image, filename=f"victory-{page+1}.png", description=f"{winner} 승리! {summary}"[:1024])) as file:
+                await channel.send(file=file)
+            state["result_pages_sent"] = page + 1
+            save_night(guild_id, state)
+    except (ImportError, OSError, ValueError, sqlite3.Error, discord.HTTPException):
+        logging.exception("승리 이미지 전송 실패, 결과표로 대체합니다.")
+        for card in result_cards(state, winner):
+            await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def end_game_locked(guild_id, state, winner):
     channel = await main_room(guild_id)
     state.update(phase="ending", winner=winner)
     save_night(guild_id, state)
     await set_game_access(channel.guild, {"phase": "finished"})
-    for card in result_cards(state, winner):
-        await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+    await send_victory(channel, guild_id, state, winner)
     state.update(phase="finished", deadline=time.time() + RESULT_SECONDS)
     save_night(guild_id, state)
 

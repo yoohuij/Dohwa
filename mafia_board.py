@@ -99,3 +99,62 @@ def render_board(rows):
     image.save(output, "PNG", compress_level=3)
     output.seek(0)
     return output
+
+
+@lru_cache(maxsize=4)
+def victory_bar(role):
+    top = {"mafia": 109, "doctor": 347, "police": 585, "citizen": 823}[role]
+    with Image.open(ROOT / "mafia" / "role-bars-preview.png") as sheet:
+        strip = sheet.crop((16, top, 1521, top + 180)).convert("RGBA")
+    mask = Image.new("L", strip.size)
+    ImageDraw.Draw(mask).polygon([(0,32),(32,0),(1472,0),(1504,32),(1504,147),(1472,179),(32,179),(0,147)], fill=255)
+    strip.putalpha(mask)
+    return strip.resize((996, 119), Image.Resampling.LANCZOS)
+
+
+def victory_icon(role):
+    if role != "citizen":
+        return asset("stickers/" + role, (88, 88))
+    icon = Image.new("RGBA", (88, 88))
+    draw = ImageDraw.Draw(icon)
+    draw.rounded_rectangle((9,46,79,80), radius=15, fill="#414e5e", outline="#fff8e7", width=4)
+    draw.ellipse((22,4,66,49), fill="#414e5e", outline="#fff8e7", width=4)
+    return icon
+
+
+def render_victory(winner, rows, page, pages):
+    background = "victory-mafia" if winner == "마피아" else "victory-survivor"
+    image = asset(background, (1086, 1448)).copy()
+    draw = ImageDraw.Draw(image)
+    for i, (role, label, nickname, data) in enumerate(rows):
+        y = 256 + i * 130
+        image.alpha_composite(victory_bar(role), (45, y))
+        image.alpha_composite(victory_icon(role), (72, y+15))
+        photo = Image.new("RGBA", (74, 74), "#b6bdc5")
+        if data:
+            try:
+                with Image.open(BytesIO(data)) as source:
+                    photo.alpha_composite(ImageOps.fit(source.convert("RGBA"), photo.size, Image.Resampling.LANCZOS))
+            except (OSError, ValueError):
+                data = None
+        if not data:
+            photo.alpha_composite(victory_icon("citizen").resize((64,64)), (5,5))
+        image.alpha_composite(photo, (180, y+22))
+        light = role in ("mafia", "police")
+        ink, edge = ("#ffffff", "#14171e") if light else ("#172026", "#ffffff")
+        name = " ".join(nickname.split()) or "—"
+        for size in range(43, 24, -2):
+            face = font(size)
+            if face.getlength(name) <= 503:
+                break
+        while len(name) > 1 and face.getlength(name) > 503:
+            name = name[:-2] + "…"
+        for x, value, style, anchor in ((291, name, face, "lm"), (919, label, font(36), "mm")):
+            draw.text((x,y+59), value, font=style, anchor=anchor, fill=ink, stroke_width=3, stroke_fill=edge)
+            draw.text((x,y+59), value, font=style, anchor=anchor, fill=ink, stroke_width=1)
+    if pages > 1:
+        draw.text((1016, 197), f"{page+1} / {pages}", font=font(27), anchor="rm", fill="white", stroke_width=2, stroke_fill="#263044")
+    output = BytesIO()
+    image.convert("RGB").save(output, "PNG", compress_level=3)
+    output.seek(0)
+    return output
