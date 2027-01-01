@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from away import AwayStore, AwayFeature, request_embed, START_TEXT, END_TEXT
 from bot import DohwaBot, bot as configured_bot
+from mafia import MAFIA_COMMANDS
 from profile_card import ProfileStore
 
 
@@ -226,7 +227,7 @@ class RoleAccessTests(unittest.IsolatedAsyncioTestCase):
             (6, (), public),
         ]:
             for command in configured_bot.tree.walk_commands():
-                if not hasattr(command, 'callback') or command.qualified_name.startswith('마피아 '):
+                if not hasattr(command, 'callback') or (command.qualified_name in MAFIA_COMMANDS and command.qualified_name not in owner_only):
                     continue
                 interaction = self.interaction(1, user_id, roles, command)
                 with self.subTest(roles=roles, command=command.qualified_name):

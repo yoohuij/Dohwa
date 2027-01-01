@@ -15,7 +15,7 @@ from chat_lock import register as register_chat_lock
 from nickname_reset import register as register_nickname_reset
 from server_compare import register as register_server_compare
 from profile_card import ProfileStore, register as register_profile
-from mafia import register as register_mafia
+from mafia import MAFIA_COMMANDS, register as register_mafia
 
 
 class DohwaCommandTree(app_commands.CommandTree):
@@ -32,12 +32,12 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return True
             await interaction.response.send_message("도화 소유자만 서버에서 사용할 수 있습니다.", ephemeral=True)
             return False
-        if command and command.startswith("마피아 ") and interaction.guild_id is not None:
+        if command in MAFIA_COMMANDS and interaction.guild_id is not None:
             if not await bot.mafia.command_check(interaction):
                 return False
             if bot.mafia.test_admin(interaction):
                 return True
-            if command in ("마피아 시간증가", "마피아 시간감축", "마피아 체크리스트", "마피아 현황판", "마피아 불참", "마피아 중참"):
+            if command in ("시간증가", "시간감축", "체크리스트", "생존자현황", "불참", "중참"):
                 return True
             if interaction.permissions.manage_guild:
                 return True

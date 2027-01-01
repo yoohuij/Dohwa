@@ -149,7 +149,10 @@ async def checks():
             ow=room.edit.call_args.kwargs['overwrites']
             assert set(ow)=={guild.default_role} and ow[guild.default_role].view_channel==(kind=='main')
         assert g['TestControlView']().is_persistent()
-        assert {'테스트시작','테스트종료','테스터','마피아'} <= {c.name for c in client.tree.get_commands()}
+        commands = client.tree.get_commands()
+        assert {'테스트시작','테스트종료','테스터','체크리스트','생존자현황'} <= {c.name for c in commands}
+        assert not client.tree.get_command('마피아')
+        assert all(c.description.startswith('(마피아 전용) ') for c in commands)
 
 with patch('asyncio.get_running_loop',return_value=MagicMock()):
     coro=checks()

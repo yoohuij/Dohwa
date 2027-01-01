@@ -147,7 +147,17 @@ async def mafia_admin_check(interaction):
 
 
 bot = None
-mafia_commands = app_commands.Group(name="마피아", description="마피아 게임 명령어")
+MAFIA_COMMANDS = {}
+
+
+def mafia_command(name, description):
+    def decorate(callback):
+        if name in MAFIA_COMMANDS:
+            raise RuntimeError(f"명령어 이름 충돌: /{name}")
+        command = app_commands.command(name=name, description=f"(마피아 전용) {description}")(callback)
+        MAFIA_COMMANDS[name] = command
+        return command
+    return decorate
 
 
 ROOM_CATEGORY_NAME = "⌒⌒ ⌒⌒ ｢ 마피아 ｣ ⌒⌒ ⌒⌒"
@@ -314,7 +324,7 @@ async def ensure_main_text_room(guild, category, voice):
     return room
 
 
-@mafia_commands.command(name="세팅", description="통화방을 지정하고 메인 채팅방과 직업방을 만듭니다.")
+@mafia_command(name="세팅", description="게임방을 설정합니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.describe(방="마피아 게임에서 사용할 음성 채널")
@@ -366,7 +376,7 @@ async def configure_main_channel(interaction: discord.Interaction, 방: discord.
         return
     except discord.HTTPException:
         await interaction.followup.send(
-            "카테고리 또는 직업방을 준비하지 못했습니다. 봇 권한을 확인하고 /마피아 세팅을 다시 해 주세요. 이미 만든 방은 재사용합니다.",
+            "카테고리 또는 직업방을 준비하지 못했습니다. 봇 권한을 확인하고 /세팅을 다시 해 주세요. 이미 만든 방은 재사용합니다.",
             ephemeral=True,
         )
         return
@@ -471,7 +481,7 @@ class RecruitmentView(discord.ui.View):
                     await interaction.followup.send("모집 시간이 끝났습니다.", ephemeral=True)
                     return
                 if opted_out(interaction.guild_id, interaction.user.id):
-                    await interaction.followup.send("영구 불참 상태입니다. /마피아 중참으로 해제한 뒤 참가해 주세요.", ephemeral=True)
+                    await interaction.followup.send("영구 불참 상태입니다. /중참으로 해제한 뒤 참가해 주세요.", ephemeral=True)
                     return
                 participants = lobby[3]
                 if interaction.user.id in participants:
@@ -888,7 +898,7 @@ class BallotPreviewButton(discord.ui.View):
         await interaction.response.send_modal(BallotPreview())
 
 
-@mafia_commands.command(name="공지미리보기", description="게임 공지 임베드를 미리 봅니다.")
+@mafia_command(name="공지미리보기", description="게임 공지를 미리 봅니다.")
 @app_commands.guild_only()
 @app_commands.choices(종류=[app_commands.Choice(name=k, value=k) for k in EVENT_CARDS])
 async def preview_event(interaction: discord.Interaction, 종류: str):
@@ -1058,13 +1068,13 @@ async def adjust_meeting(interaction, seconds):
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "처리하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
 
 
-@mafia_commands.command(name="시간증가", description="남은 회의 시간을 30초 늘립니다.")
+@mafia_command(name="시간증가", description="회의를 30초 연장합니다.")
 @app_commands.guild_only()
 async def increase_time(interaction: discord.Interaction):
     await adjust_meeting(interaction, 30)
 
 
-@mafia_commands.command(name="시간감축", description="남은 회의 시간을 30초 줄입니다.")
+@mafia_command(name="시간감축", description="회의를 30초 단축합니다.")
 @app_commands.guild_only()
 async def decrease_time(interaction: discord.Interaction):
     await adjust_meeting(interaction, -30)
@@ -1083,17 +1093,15 @@ async def host_phase_action(interaction, action):
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "처리하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
 
 
-@mafia_commands.command(name="투표종료", description="투표를 집계하고 최후의 반론을 시작합니다.")
+@mafia_command(name="투표종료", description="지목 투표를 마감합니다.")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.check(mafia_admin_check)
 async def close_vote(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_vote)
 
 
-@mafia_commands.command(name="반론종료", description="최후의 반론을 끝내고 채팅 권한을 복구합니다.")
+@mafia_command(name="반론종료", description="최후의 반론을 마칩니다.")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.check(mafia_admin_check)
 async def close_defense(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_defense)
@@ -1156,9 +1164,8 @@ class ExecutionVoteView(discord.ui.View):
 
 
 
-@mafia_commands.command(name="처형투표종료", description="찬반 투표를 집계하고 밤으로 넘어갑니다.")
+@mafia_command(name="처형투표종료", description="처형 찬반 투표를 마감합니다.")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.check(mafia_admin_check)
 async def close_execution_vote(interaction: discord.Interaction):
     await host_phase_action(interaction, finish_execution_vote)
@@ -1201,7 +1208,7 @@ async def game_channels(guild):
     for kind in ("main", "mafia", "police", "doctor", "ghost"):
         channel = channels.get(saved.get(kind))
         if not isinstance(channel, discord.TextChannel):
-            raise ValueError("게임방이 없어 진행할 수 없습니다. /마피아 세팅을 확인해 주세요.")
+            raise ValueError("게임방이 없어 진행할 수 없습니다. /세팅을 확인해 주세요.")
         result[kind] = channel
     return result
 
@@ -1303,7 +1310,7 @@ async def start_game(interaction):
     async with lobby_locks.setdefault(interaction.guild_id, asyncio.Lock()):
         try:
             if game_stop_requested(interaction.guild_id):
-                raise ValueError("강제종료 정리가 필요합니다. /마피아 강제종료 또는 /마피아 세팅을 먼저 완료해 주세요.")
+                raise ValueError("강제종료 정리가 필요합니다. /강제종료 또는 /세팅을 먼저 완료해 주세요.")
             lobby = load_lobby(interaction.guild_id)
             state = load_night(interaction.guild_id)
             if state and state["phase"] not in ("idle", "ended"):
@@ -1748,7 +1755,7 @@ def checklist_state(guild_id, owner_id, game_id=None):
     if not state or state["phase"] in ("idle", "ended", "recruiting", "finished", "ending", "resetting") or str(owner_id) not in state.get("assignments", {}):
         raise ValueError("진행 중인 게임의 참가자만 체크리스트를 사용할 수 있습니다.")
     if game_id is not None and state.get("game_id") != game_id:
-        raise ValueError("이전 게임의 체크리스트입니다. /마피아 체크리스트로 다시 열어 주세요.")
+        raise ValueError("이전 게임의 체크리스트입니다. /체크리스트로 다시 열어 주세요.")
     if not state.get("game_id"):
         state["game_id"] = uuid4().hex
         save_night(guild_id, state)
@@ -1840,7 +1847,7 @@ async def show_board(interaction, game_id=None, page=0, editing=False):
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "현황판을 열지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
 
 
-@mafia_commands.command(name="현황판", description="내 체크리스트가 반영된 생존자 현황판을 봅니다. 가운데 버튼으로 새로고침합니다.")
+@mafia_command(name="생존자현황", description="내 체크리스트가 반영된 현황을 봅니다.")
 @app_commands.guild_only()
 async def open_board(interaction: discord.Interaction):
     await show_board(interaction)
@@ -1913,7 +1920,7 @@ class ChecklistPages(discord.ui.View):
             self.add_item(button)
 
 
-@mafia_commands.command(name="체크리스트", description="참가자별 의심 직업을 기록하는 개인 팝업을 엽니다.")
+@mafia_command(name="체크리스트", description="참가자별 의심 직업을 기록합니다.")
 @app_commands.guild_only()
 @app_commands.describe(페이지="참가자 5명씩 표시합니다. 기본값은 1페이지입니다.")
 async def open_checklist(interaction: discord.Interaction, 페이지: app_commands.Range[int, 1] = 1):
@@ -1934,9 +1941,8 @@ def game_stop_requested(guild_id, value=None):
         return connection.execute("SELECT 1 FROM emergency_stops WHERE guild_id=?", (guild_id,)).fetchone() is not None
 
 
-@mafia_commands.command(name="조사결과띄우기", description="가장 최근에 확정된 조사 결과를 경찰방에 다시 띄웁니다.")
+@mafia_command(name="조사결과띄우기", description="최근 조사 결과를 경찰방에 다시 올립니다.")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.check(mafia_admin_check)
 async def repost_investigation(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1962,9 +1968,8 @@ async def repost_investigation(interaction: discord.Interaction):
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "결과를 보내지 못했습니다. 경찰방 권한과 이미지 파일을 확인한 뒤 다시 실행해 주세요.", ephemeral=True)
 
 
-@mafia_commands.command(name="강제종료", description="게임을 즉시 중단하고 게임방을 대기 상태로 초기화합니다.")
+@mafia_command(name="강제종료", description="게임을 중단하고 방을 초기화합니다.")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.check(mafia_admin_check)
 async def force_end_game(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -2018,11 +2023,11 @@ async def force_end_game(interaction: discord.Interaction):
             with closing(report_connection()) as connection, connection:
                 connection.execute("DELETE FROM investigation_reports WHERE guild_id=?", (guild_id,))
             if errors:
-                await interaction.followup.send("게임은 중단했습니다. 일부 방을 정리하지 못해 중단 상태를 유지합니다. 봇 권한을 확인한 뒤 /마피아 강제종료를 다시 실행해 주세요.", ephemeral=True)
+                await interaction.followup.send("게임은 중단했습니다. 일부 방을 정리하지 못해 중단 상태를 유지합니다. 봇 권한을 확인한 뒤 /강제종료를 다시 실행해 주세요.", ephemeral=True)
                 return
             save_night(guild_id, {"phase": "idle"})
             game_stop_requested(guild_id, False)
-        await interaction.followup.send("게임을 강제종료하고 남아 있는 게임방을 초기화했습니다. 삭제된 방이 있다면 /마피아 세팅으로 다시 준비해 주세요.", ephemeral=True)
+        await interaction.followup.send("게임을 강제종료하고 남아 있는 게임방을 초기화했습니다. 삭제된 방이 있다면 /세팅으로 다시 준비해 주세요.", ephemeral=True)
     except (discord.HTTPException, sqlite3.Error, OSError):
         logging.exception("강제종료 중 오류: %s", guild_id)
         await interaction.followup.send("강제종료 처리 중 오류가 발생했습니다. 권한을 확인한 뒤 다시 실행해 주세요. 저장된 중단 요청은 자동 진행을 차단합니다.", ephemeral=True)
@@ -2166,7 +2171,7 @@ async def change_spectator_choice(interaction, enabled):
             if active and (enabled or interaction.user.id not in state.get("alive", [])):
                 await make_member_ghost_locked(interaction.user, state, "불참" if enabled else "중도참여")
             if enabled:
-                message = "불참을 설정했습니다. /마피아 중참을 사용하기 전까지 다음 게임에서도 관전자로 유지됩니다."
+                message = "불참을 설정했습니다. /중참을 사용하기 전까지 다음 게임에서도 관전자로 유지됩니다."
             elif active and interaction.user.id not in state.get("alive", []):
                 message = "영구 불참을 해제했습니다. 이번 판은 귀신으로 관전하고 다음 판부터 참가할 수 있습니다."
             else:
@@ -2179,13 +2184,13 @@ async def change_spectator_choice(interaction, enabled):
         await interaction.followup.send("설정 처리 중 오류가 발생했습니다. 저장된 불참 여부는 유지됩니다. 닉네임·채널 권한을 확인하고 다시 시도해 주세요.", ephemeral=True)
 
 
-@mafia_commands.command(name="불참", description="해제할 때까지 영구 관전자로 설정하고 닉네임에 (관전자)를 붙입니다.")
+@mafia_command(name="불참", description="계속 관전자로 참여합니다.")
 @app_commands.guild_only()
 async def opt_out_game(interaction: discord.Interaction):
     await change_spectator_choice(interaction, True)
 
 
-@mafia_commands.command(name="중참", description="영구 불참을 해제합니다. 진행 중인 게임에는 귀신으로 참여합니다.")
+@mafia_command(name="중참", description="불참을 해제하고 이번 판은 관전합니다.")
 @app_commands.guild_only()
 async def opt_in_game(interaction: discord.Interaction):
     await change_spectator_choice(interaction, False)
@@ -2384,9 +2389,7 @@ def register(client):
     if bot is not None and bot is not client:
         raise RuntimeError("마피아 기능은 하나의 도화 클라이언트에만 등록할 수 있습니다.")
     bot = client
-    if client.tree.get_command("마피아") is None:
-        client.tree.add_command(mafia_commands)
-    for command in (manage_testers, start_test, stop_test, revive_test_player):
+    for command in MAFIA_COMMANDS.values():
         existing = client.tree.get_command(command.name)
         if existing is not None and existing is not command:
             raise RuntimeError(f"명령어 이름 충돌: /{command.name}")
@@ -2430,7 +2433,7 @@ async def test_channels(guild):
     saved = load_room_ids(guild.id)
     for kind in ("category", "voice"):
         if saved.get(kind) is None:
-            raise ValueError("먼저 /마피아 세팅으로 게임방과 음성방을 지정해 주세요.")
+            raise ValueError("먼저 /세팅으로 게임방과 음성방을 지정해 주세요.")
         channel = guild.get_channel(saved.get(kind)) or await guild.fetch_channel(saved[kind])
         rooms[kind] = channel
     return rooms
@@ -2500,7 +2503,7 @@ async def owner_only(interaction):
     return False
 
 
-@app_commands.command(name="테스트시작", description="소유자 전용: 인원 제한 없이 마피아 임시 테스트를 시작합니다.")
+@mafia_command(name="테스트시작", description="소유자가 테스트를 시작합니다.")
 @app_commands.guild_only()
 async def start_test(interaction: discord.Interaction):
     if not await owner_only(interaction):
@@ -2585,7 +2588,7 @@ async def stop_test_response(interaction):
         await interaction.followup.send(str(error) if isinstance(error,ValueError) else "정리를 완료하지 못했습니다. 권한을 확인한 뒤 /테스트종료를 다시 실행하세요.",ephemeral=True)
 
 
-@app_commands.command(name="테스트종료", description="소유자 전용: 임시 테스트를 끝내고 원래 채널 권한을 복원합니다.")
+@mafia_command(name="테스트종료", description="소유자가 테스트를 종료합니다.")
 @app_commands.guild_only()
 async def stop_test(interaction: discord.Interaction):
     if not await owner_only(interaction):
@@ -2594,7 +2597,7 @@ async def stop_test(interaction: discord.Interaction):
     await stop_test_response(interaction)
 
 
-@app_commands.command(name="부활", description="마피아 테스트 중 사망한 참가자를 기존 직업으로 부활시킵니다.")
+@mafia_command(name="부활", description="테스트 참가자를 부활시킵니다.")
 @app_commands.guild_only()
 @app_commands.describe(유저="부활시킬 테스트 참가자")
 async def revive_test_player(interaction: discord.Interaction, 유저: discord.Member):
@@ -2621,7 +2624,7 @@ async def revive_test_player(interaction: discord.Interaction, 유저: discord.M
         await interaction.followup.send(str(error) if isinstance(error, ValueError) else "부활 또는 권한 갱신에 실패했습니다. /부활로 다시 시도해 주세요.", ephemeral=True)
 
 
-@app_commands.command(name="테스터", description="소유자 전용: 마피아 테스터를 추가·삭제하거나 조회합니다.")
+@mafia_command(name="테스터", description="소유자가 테스터 명단을 관리합니다.")
 @app_commands.guild_only()
 @app_commands.choices(동작=[app_commands.Choice(name=n,value=n) for n in ("추가","삭제","목록")])
 async def manage_testers(interaction: discord.Interaction, 동작:str, 유저:discord.Member=None):
