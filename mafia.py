@@ -1905,71 +1905,66 @@ async def open_board(interaction: discord.Interaction):
     await show_board(interaction)
 
 
-class ChecklistModal(discord.ui.Modal):
-    def __init__(self, guild_id, owner_id, state, page=0):
-        players = sorted(int(uid) for uid in state["assignments"])
-        self.pages = max(1, (len(players) + 4) // 5)
-        self.page = min(max(page, 0), self.pages - 1)
-        super().__init__(title=f"체크리스트 · {self.page + 1}/{self.pages}", timeout=900)
+class ChecklistPages(discord.ui.View):
+    def __init__(self, guild_id, owner_id, state, page):
+        super().__init__(timeout=900)
         self.guild_id, self.owner_id, self.game_id = guild_id, owner_id, state["game_id"]
-        self.selections = {}
+        players = sorted(int(uid) for uid in state["assignments"])
+        pages = max(1, math.ceil(len(players) / CHECKLIST_PAGE_SIZE))
+        self.page = max(0, min(page, pages - 1))
+        start = self.page * CHECKLIST_PAGE_SIZE
         records = read_checklist(guild_id, self.game_id, owner_id)
-        for uid in players[self.page * 5:(self.page + 1) * 5]:
-            current = records.get(uid, "clear")
-            options = [discord.SelectOption(label=label, value=value, emoji=CHECKLIST_ICONS.get(value, "❓"), default=current == value)
-                       for value, label in (("clear", "미지정"), *CHECKLIST_ROLES.items())]
-            select = discord.ui.Select(options=options, min_values=1, max_values=1)
+        for row, uid in enumerate(players[start:start + CHECKLIST_PAGE_SIZE]):
             name = state.get("names", {}).get(str(uid), str(uid))
             status = " · 사망" if uid not in state["alive"] else ""
-            self.add_item(discord.ui.Label(text=f"{name[:35]}{status}", component=select))
-            self.selections[uid] = select
+            current = records.get(uid, "clear")
+            options = [
+                discord.SelectOption(label=f"{name[:35]} · {label}", value=value,
+                                     emoji=CHECKLIST_ICONS.get(value, "❓"))
+                for value, label in (("clear", "미지정"), *CHECKLIST_ROLES.items())
+            ]
+            menu = discord.ui.Select(row=row, options=options, placeholder=(
+                f"{start + row + 1}. {name[:35]}{status}  |  "
+                f"{CHECKLIST_ICONS.get(current, '❓')} {CHECKLIST_ROLES.get(current, '미지정')}"
+            ))
 
-    async def on_submit(self, interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            if interaction.guild_id != self.guild_id or interaction.user.id != self.owner_id:
-                raise ValueError("본인의 체크리스트만 저장할 수 있습니다.")
-            async with lobby_locks.setdefault(self.guild_id, asyncio.Lock()):
-                state = checklist_state(self.guild_id, self.owner_id, self.game_id)
-                choices = {}
-                for uid, select in self.selections.items():
-                    if str(uid) not in state["assignments"] or len(select.values) != 1 or select.values[0] not in (*CHECKLIST_ROLES, "clear"):
-                        raise ValueError("선택 내용을 확인해 주세요.")
-                    choices[uid] = select.values[0]
-                with closing(checklist_connection()) as connection, connection:
-                    for uid, choice in choices.items():
-                        if choice == "clear":
-                            connection.execute("DELETE FROM personal_checklists WHERE guild_id=? AND game_id=? AND owner_id=? AND target_id=?", (self.guild_id, self.game_id, self.owner_id, uid))
-                        else:
-                            connection.execute("INSERT INTO personal_checklists VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, game_id, owner_id, target_id) DO UPDATE SET suspicion=excluded.suspicion", (self.guild_id, self.game_id, self.owner_id, uid, choice))
-                await interaction.followup.send("체크리스트를 저장했습니다.", ephemeral=True,
-                    view=ChecklistPages(self.guild_id, self.owner_id, self.game_id, self.page, self.pages))
-        except (ValueError, sqlite3.Error) as error:
-            await interaction.followup.send(str(error) if isinstance(error, ValueError) else "저장하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+            async def choose(interaction, target=uid, select=menu):
+                await self.update_message(interaction, self.page, target, select.values[0])
 
+            menu.callback = choose
+            self.add_item(menu)
+        for label, target in (("◀", self.page - 1), (f"{self.page + 1} / {pages}", self.page), ("▶", self.page + 1)):
+            enabled = target != self.page and 0 <= target < pages
+            button = discord.ui.Button(label=label, row=4, disabled=not enabled,
+                                       style=discord.ButtonStyle.primary if enabled else discord.ButtonStyle.secondary)
 
-class ChecklistPages(discord.ui.View):
-    @discord.ui.button(label="생존자 현황", style=discord.ButtonStyle.primary)
-    async def board(self, interaction, button):
-        if interaction.user.id != self.owner_id or interaction.guild_id != self.guild_id:
-            return await interaction.response.send_message("본인의 현황판을 열어 주세요.", ephemeral=True)
-        await show_board(interaction, self.game_id, self.page * 5 // 9)
+            async def turn(interaction, selected=target):
+                await self.update_message(interaction, selected)
 
-    def __init__(self, guild_id, owner_id, game_id, page, pages):
-        super().__init__(timeout=900)
-        self.guild_id, self.owner_id, self.game_id = guild_id, owner_id, game_id
-        for label, target in (("◀", page - 1), ("다시 열기", page), ("▶", page + 1)):
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, disabled=not 0 <= target < pages)
-            async def open_page(interaction, selected=target):
-                try:
-                    if interaction.guild_id != self.guild_id or interaction.user.id != self.owner_id:
-                        raise ValueError("본인의 체크리스트만 열 수 있습니다.")
-                    state = checklist_state(self.guild_id, self.owner_id, self.game_id)
-                    await interaction.response.send_modal(ChecklistModal(self.guild_id, self.owner_id, state, selected))
-                except ValueError as error:
-                    await interaction.response.send_message(str(error), ephemeral=True)
-            button.callback = open_page
+            button.callback = turn
             self.add_item(button)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.owner_id and interaction.guild_id == self.guild_id:
+            return True
+        await interaction.response.send_message("본인의 체크리스트만 사용할 수 있습니다.", ephemeral=True)
+        return False
+
+    async def update_message(self, interaction, page, target=None, choice=None):
+        try:
+            state = checklist_state(self.guild_id, self.owner_id, self.game_id)
+            if target is not None:
+                if str(target) not in state["assignments"]:
+                    raise ValueError("현재 게임 참가자만 선택해 주세요.")
+                write_checklist(self.guild_id, self.game_id, self.owner_id, target, choice)
+            view = ChecklistPages(self.guild_id, self.owner_id, state, page)
+            await interaction.response.edit_message(view=view)
+        except (ValueError, sqlite3.Error) as error:
+            await interaction.response.send_message(str(error) if isinstance(error, ValueError) else "체크리스트를 갱신하지 못했습니다.", ephemeral=True)
+
+    @discord.ui.button(label="생존자 현황", row=4, style=discord.ButtonStyle.primary)
+    async def board(self, interaction, button):
+        await show_board(interaction, self.game_id, self.page * CHECKLIST_PAGE_SIZE // 9)
 
 
 async def send_mafia_guide(interaction: discord.Interaction, filename: str, description: str, content=None):
@@ -2066,11 +2061,12 @@ async def show_mafia_roles(interaction: discord.Interaction):
 
 @mafia_command(name="체크리스트", description="참가자별 의심 직업을 기록합니다.")
 @app_commands.guild_only()
-@app_commands.describe(페이지="참가자 5명씩 표시합니다. 기본값은 1페이지입니다.")
+@app_commands.describe(페이지="참가자 4명씩 표시합니다. 기본값은 1페이지입니다.")
 async def open_checklist(interaction: discord.Interaction, 페이지: app_commands.Range[int, 1] = 1):
     try:
         state = checklist_state(interaction.guild_id, interaction.user.id)
-        await interaction.response.send_modal(ChecklistModal(interaction.guild_id, interaction.user.id, state, 페이지 - 1))
+        view = ChecklistPages(interaction.guild_id, interaction.user.id, state, 페이지 - 1)
+        await interaction.response.send_message("## 체크리스트", view=view, ephemeral=True)
     except (ValueError, sqlite3.Error) as error:
         await interaction.response.send_message(str(error) if isinstance(error, ValueError) else "체크리스트를 열지 못했습니다.", ephemeral=True)
 
