@@ -1170,7 +1170,7 @@ MEETING_SECONDS = 180
 VOTE_SECONDS = 60
 DEFENSE_SECONDS = 30
 EXECUTION_SECONDS = 30
-RESULT_SECONDS = 10
+RESULT_SECONDS = 30
 
 
 def winner_of(state):
@@ -1521,12 +1521,34 @@ async def finish_execution_vote(guild_id):
             await start_night_locked(guild_id, state, ("부결", "처형이 부결되어 밤으로 넘어갑니다."))
 
 
+RESULT_ICONS = {"mafia": "🔫", "police": "🚓", "doctor": "💉", "citizen": "👤"}
+
+
+def result_cards(state, winner):
+    players = sorted(state["assignments"].items(), key=lambda item: list(ROLES).index(item[1]))
+    lines = [f"<@{uid}> ─ {RESULT_ICONS.get(role, '❔')} | **{ROLES[role].name}**"
+             for uid, role in players]
+    pages = max(1, math.ceil(len(lines) / 25))
+    for page in range(pages):
+        card = discord.Embed(
+            title=f"🏆 {winner} 승리!",
+            description="\n".join(lines[page * 25:(page + 1) * 25]),
+            color=0xB71C1C if winner == "마피아" else 0x3498DB,
+        )
+        footer = f"참가자 {len(lines)}명  ·  {RESULT_SECONDS}초 후 대기 화면으로 돌아갑니다"
+        if pages > 1:
+            footer = f"{page + 1}/{pages}  ·  {footer}"
+        card.set_footer(text=footer)
+        yield card
+
+
 async def end_game_locked(guild_id, state, winner):
     channel = await main_room(guild_id)
     state.update(phase="ending", winner=winner)
     save_night(guild_id, state)
     await set_game_access(channel.guild, {"phase": "finished"})
-    await channel.send(embed=discord.Embed(title=f"{winner} 승리!", description="게임이 종료되었습니다. 10초 뒤 대화를 정리하고 대기 화면으로 돌아갑니다.", color=0x4A0E16))
+    for card in result_cards(state, winner):
+        await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
     state.update(phase="finished", deadline=time.time() + RESULT_SECONDS)
     save_night(guild_id, state)
 
