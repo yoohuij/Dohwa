@@ -9,6 +9,29 @@ import mafia
 
 
 class ChecklistTest(unittest.IsolatedAsyncioTestCase):
+    async def test_board_button_after_paging(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(mafia, "DB_PATH", Path(folder) / "game.db"):
+            players = list(range(1, 15))
+            mafia.save_night(10, dict(game_id="one", phase="night", alive=players,
+                                      assignments={str(i): "citizen" for i in players}, names={}))
+            pages = []
+
+            async def receive(attachments, view):
+                self.assertEqual(attachments[0].fp.read(8), b"\x89PNG\r\n\x1a\n")
+                pages.append(view.children[1].label)
+
+            it = SimpleNamespace(guild_id=10, user=SimpleNamespace(id=1), response=AsyncMock(),
+                                 edit_original_response=receive)
+            await mafia.open_checklist.callback(it)
+            view = it.response.send_message.await_args.kwargs["view"]
+            await view.board.callback(it)
+            for _ in range(3):
+                await next(b for b in view.children if getattr(b, "label", "") == "▶").callback(it)
+                view = it.response.edit_message.await_args.kwargs["view"]
+            await view.board.callback(it)
+            await mafia.open_board.callback(it)
+            self.assertEqual(pages, ["1/2", "2/2", "1/2"])
+
     async def test_private_message(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(mafia, "DB_PATH", Path(folder) / "game.db"):
             state = dict(game_id="one", phase="night", alive=[1, 2, 3, 4],
