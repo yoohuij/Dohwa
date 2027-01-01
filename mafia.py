@@ -1965,14 +1965,73 @@ async def show_mafia_rules(interaction: discord.Interaction):
     )
 
 
+ROLE_GUIDES = (
+    ("mafia", "마피아는 밤마다 살해할 대상을 고릅니다."),
+    ("police", "경찰은 밤마다 마피아 여부를 조사합니다."),
+    ("doctor", "의사는 매일 밤 한 명을 보호합니다."),
+    ("citizen", "시민은 토론과 투표로 마피아를 찾습니다."),
+)
+GUIDE_SLOTS = 4
+
+
+def render_role_guide(page):
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(ASSET_DIR / "guide-roles.jpg") as base:
+        board = base.convert("RGB")
+    descriptions = []
+    for slot in range(GUIDE_SLOTS):
+        index = page * GUIDE_SLOTS + slot
+        if index < len(ROLE_GUIDES):
+            key, description = ROLE_GUIDES[index]
+            descriptions.append(description)
+        else:
+            key = "unknown-right" if slot % 2 else "unknown-left"
+        with Image.open(ASSET_DIR / "guide" / f"{key}.png") as card:
+            board.paste(card, (78, 226 + slot * 283), card)
+    output = BytesIO()
+    board.save(output, "JPEG", quality=94, subsampling=0)
+    output.seek(0)
+    return output, " ".join(descriptions) or "아직 공개된 직업이 없습니다."
+
+
+class RoleGuidePages(discord.ui.View):
+    def __init__(self, page):
+        super().__init__(timeout=900)
+        pages = max(2, (len(ROLE_GUIDES) + GUIDE_SLOTS - 1) // GUIDE_SLOTS)
+        self.page = page
+        self.previous_page.disabled = page == 0
+        self.counter.label = f"{page + 1} / {pages}"
+        self.next_page.disabled = page == pages - 1
+
+    @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary)
+    async def previous_page(self, interaction, button):
+        await send_role_guide(interaction, self.page - 1)
+
+    @discord.ui.button(label="페이지", disabled=True, style=discord.ButtonStyle.secondary)
+    async def counter(self, interaction, button):
+        pass
+
+    @discord.ui.button(emoji="▶", style=discord.ButtonStyle.secondary)
+    async def next_page(self, interaction, button):
+        await send_role_guide(interaction, self.page + 1)
+
+
+async def send_role_guide(interaction, page):
+    await interaction.response.defer(ephemeral=True, thinking=interaction.type == discord.InteractionType.application_command)
+    try:
+        image, description = await asyncio.to_thread(render_role_guide, page)
+        with closing(discord.File(image, filename=f"roles-{page + 1}.jpg", description=description)) as file:
+            await interaction.edit_original_response(attachments=[file], view=RoleGuidePages(page))
+    except OSError:
+        await interaction.followup.send("직업판을 불러오지 못했습니다.", ephemeral=True)
+
+
 @mafia_command(name="직업설명", description="직업별 능력을 확인합니다.")
 @app_commands.guild_only()
 async def show_mafia_roles(interaction: discord.Interaction):
-    await send_mafia_guide(
-        interaction, "guide-roles.jpg",
-        "밤마다 마피아는 살해 대상을 고르고 경찰은 마피아 여부를 조사하며 의사는 한 명을 보호합니다. "
-        "시민은 토론과 투표로 마피아를 찾아냅니다.",
-    )
+    await send_role_guide(interaction, 0)
 
 
 @mafia_command(name="체크리스트", description="참가자별 의심 직업을 기록합니다.")
