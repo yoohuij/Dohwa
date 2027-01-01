@@ -1338,7 +1338,7 @@ async def finish_recruitment(guild_id):
         guild = channel.guild
         if state["phase"] == "recruiting":
             lobby = load_lobby(guild_id)
-            participants, names, avatars = [], {}, {}
+            participants, names, avatars, roster = [], {}, {}, {}
             for uid in lobby[3]:
                 try:
                     member = guild.get_member(uid) or await guild.fetch_member(uid)
@@ -1348,6 +1348,7 @@ async def finish_recruitment(guild_id):
                     participants.append(uid)
                     names[str(uid)] = member.display_name
                     avatars[str(uid)] = str(member.display_avatar.url)
+                    roster[uid] = member
             save_lobby(guild_id, lobby[0], lobby[1], False, participants)
             try:
                 message = await channel.fetch_message(lobby[1])
@@ -1359,6 +1360,7 @@ async def finish_recruitment(guild_id):
                 save_night(guild_id, {"phase": "idle"})
                 return
             state.update(phase="starting", assignments=random_assignments(participants), alive=participants, names=names, avatars=avatars, ghosts={})
+            await cache_board_avatars(guild_id, state["game_id"], roster)
             voice = channel.guild.get_channel(load_room_ids(guild_id).get("voice"))
             if isinstance(voice, discord.VoiceChannel):
                 for member in voice.members:
@@ -1735,6 +1737,7 @@ CHECKLIST_ICONS = {"mafia": "🔫", "police": "🚓", "doctor": "💉"}
 
 def checklist_connection():
     connection = sqlite3.connect(DB_PATH)
+    connection.execute("CREATE TABLE IF NOT EXISTS mafia_portraits (guild_id INTEGER, game_id TEXT, uid INTEGER, photo BLOB, PRIMARY KEY(guild_id,game_id,uid))")
     connection.execute("CREATE TABLE IF NOT EXISTS personal_checklists (guild_id INTEGER NOT NULL, game_id TEXT NOT NULL, owner_id INTEGER NOT NULL, target_id INTEGER NOT NULL, suspicion TEXT NOT NULL, PRIMARY KEY (guild_id, game_id, owner_id, target_id))")
     connection.commit()
     return connection
@@ -1769,7 +1772,78 @@ def write_checklist(guild_id, game_id, owner_id, target_id, suspicion):
 
 def clear_checklists(guild_id):
     with closing(checklist_connection()) as connection, connection:
+        connection.execute("DELETE FROM mafia_portraits WHERE guild_id=?", (guild_id,))
         connection.execute("DELETE FROM personal_checklists WHERE guild_id=?", (guild_id,))
+
+
+async def cache_board_avatars(guild_id, game_id, members):
+    members = {uid: m for uid, m in members.items() if isinstance(m.display_avatar, discord.Asset)}
+    if not members:
+        return
+    limit = asyncio.Semaphore(8)
+    async def read(uid, member):
+        async with limit:
+            try:
+                asset = member.display_avatar.with_static_format("png").with_size(256)
+                return uid, await asyncio.wait_for(asset.read(), timeout=4)
+            except (discord.HTTPException, OSError, asyncio.TimeoutError):
+                pass
+            return uid, None
+    portraits = await asyncio.gather(*(read(uid, member) for uid, member in members.items()))
+    with closing(checklist_connection()) as connection, connection:
+        connection.executemany("INSERT OR REPLACE INTO mafia_portraits VALUES (?,?,?,?)",
+                               [(guild_id, game_id, uid, data) for uid, data in portraits if data])
+
+
+def board_rows(guild_id, owner_id, state, page):
+    game_id = state["game_id"]
+    players = sorted(int(uid) for uid in state["assignments"])
+    pages = max(1, math.ceil(len(players) / 9))
+    page = min(max(page, 0), pages - 1)
+    choices = read_checklist(guild_id, game_id, owner_id)
+    rows = []
+    with closing(checklist_connection()) as connection:
+        for uid in players[page*9:page*9+9]:
+            photo = connection.execute("SELECT photo FROM mafia_portraits WHERE guild_id=? AND game_id=? AND uid=?",
+                                       (guild_id, game_id, uid)).fetchone()
+            reason = None if uid in state["alive"] else state.get("ghosts", {}).get(str(uid), "귀신")
+            rows.append((state["names"].get(str(uid), str(uid)), photo[0] if photo else None, choices.get(uid), reason))
+    return rows, page, pages
+
+
+class BoardView(discord.ui.View):
+    def __init__(self, owner, game_id, page, pages):
+        super().__init__(timeout=900)
+        for label, target in (("◀", page-1), (f"{page+1}/{pages}", page), ("▶", page+1)):
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, disabled=not 0 <= target < pages)
+            async def turn(interaction, selected=target):
+                if interaction.user.id != owner:
+                    return await interaction.response.send_message("본인의 현황판을 열어 주세요.", ephemeral=True)
+                await show_board(interaction, game_id, selected, True)
+            button.callback = turn
+            self.add_item(button)
+
+
+async def show_board(interaction, game_id=None, page=0, editing=False):
+    await interaction.response.defer(ephemeral=True, thinking=not editing)
+    guild_id, owner = interaction.guild_id, interaction.user.id
+    try:
+        from mafia_board import render_board
+        state = checklist_state(guild_id, owner, game_id)
+        rows, page, pages = board_rows(guild_id, owner, state, page)
+        image = await asyncio.to_thread(render_board, rows)
+        checklist_state(guild_id, owner, state["game_id"])
+        view = BoardView(owner, state["game_id"], page, pages)
+        with closing(discord.File(image, filename="survivors.png")) as file:
+            await interaction.edit_original_response(attachments=[file], view=view)
+    except (ValueError, sqlite3.Error, OSError, discord.HTTPException) as error:
+        await interaction.followup.send(str(error) if isinstance(error, ValueError) else "현황판을 열지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
+
+
+@mafia_commands.command(name="현황판", description="내 체크리스트가 반영된 생존자 현황판을 봅니다. 가운데 버튼으로 새로고침합니다.")
+@app_commands.guild_only()
+async def open_board(interaction: discord.Interaction):
+    await show_board(interaction)
 
 
 class ChecklistModal(discord.ui.Modal):
@@ -1816,6 +1890,12 @@ class ChecklistModal(discord.ui.Modal):
 
 
 class ChecklistPages(discord.ui.View):
+    @discord.ui.button(label="생존자 현황", style=discord.ButtonStyle.primary)
+    async def board(self, interaction, button):
+        if interaction.user.id != self.owner_id or interaction.guild_id != self.guild_id:
+            return await interaction.response.send_message("본인의 현황판을 열어 주세요.", ephemeral=True)
+        await show_board(interaction, self.game_id, self.page * 5 // 9)
+
     def __init__(self, guild_id, owner_id, game_id, page, pages):
         super().__init__(timeout=900)
         self.guild_id, self.owner_id, self.game_id = guild_id, owner_id, game_id
@@ -2448,6 +2528,7 @@ async def start_test(interaction: discord.Interaction):
                 "names":{str(uid):m.display_name for uid,m in members.items()}, "ghosts":{}, "mafia":[], "police":[], "doctors":{},
                 "votes":{}, "execution_votes":{}, "meeting_deadline":time.time()+MEETING_SECONDS}
             save_night(interaction.guild_id,state)
+            await cache_board_avatars(interaction.guild_id, state["game_id"], members)
             await set_test_access(interaction.guild,state)
             await refresh_test_panel(interaction.guild,state)
         await interaction.followup.send("임시 테스트를 시작했습니다. 메인 패널에서 시점과 역할을 선택하세요. 종료: /테스트종료", ephemeral=True)
@@ -2565,6 +2646,7 @@ async def manage_testers(interaction: discord.Interaction, 동작:str, 유저:di
                         state["assignments"][str(uid)] = "tester"
                         state["alive"].append(uid)
                         state["names"][str(uid)] = 유저.display_name
+                        await cache_board_avatars(interaction.guild_id, state["game_id"], {uid: 유저})
                 else:
                     state["test_members"] = [i for i in state["test_members"] if i != uid]
                     mark_ghost(state,uid,"테스터 제외")

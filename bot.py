@@ -37,7 +37,7 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return False
             if bot.mafia.test_admin(interaction):
                 return True
-            if command in ("마피아 시간증가", "마피아 시간감축", "마피아 체크리스트", "마피아 불참", "마피아 중참"):
+            if command in ("마피아 시간증가", "마피아 시간감축", "마피아 체크리스트", "마피아 현황판", "마피아 불참", "마피아 중참"):
                 return True
             if interaction.permissions.manage_guild:
                 return True
