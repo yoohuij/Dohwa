@@ -37,7 +37,7 @@ class DohwaCommandTree(app_commands.CommandTree):
                 return False
             if bot.mafia.test_admin(interaction):
                 return True
-            if command in ("시간증가", "시간감축", "체크리스트", "생존자현황", "불참", "중참"):
+            if command in ("시간증가", "시간감축", "체크리스트", "생존자현황", "규칙설명", "직업설명", "불참", "중참"):
                 return True
             if interaction.permissions.manage_guild:
                 return True

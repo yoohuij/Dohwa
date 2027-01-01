@@ -1949,6 +1949,32 @@ class ChecklistPages(discord.ui.View):
             self.add_item(button)
 
 
+async def send_mafia_guide(interaction: discord.Interaction, filename: str, description: str):
+    with closing(discord.File(ASSET_DIR / filename, description=description)) as guide:
+        await interaction.response.send_message(file=guide, ephemeral=True)
+
+
+@mafia_command(name="규칙설명", description="게임 진행과 승리 조건을 확인합니다.")
+@app_commands.guild_only()
+async def show_mafia_rules(interaction: discord.Interaction):
+    await send_mafia_guide(
+        interaction, "guide-rules.jpg",
+        "60초간 6명 이상 모집 후 직업을 무작위로 배정합니다. 밤 90초, 토론 3분, 지목 투표 60초. "
+        "최다 득표자가 한 명이면 반론 30초 후 찬반 투표 30초 동안 찬성이 더 많을 때만 처형합니다. "
+        "마피아가 전멸하면 시민 팀이, 마피아가 나머지 생존자 수 이상이면 마피아가 승리합니다.",
+    )
+
+
+@mafia_command(name="직업설명", description="직업별 능력을 확인합니다.")
+@app_commands.guild_only()
+async def show_mafia_roles(interaction: discord.Interaction):
+    await send_mafia_guide(
+        interaction, "guide-roles.jpg",
+        "밤마다 마피아는 살해 대상을 고르고 경찰은 마피아 여부를 조사하며 의사는 한 명을 보호합니다. "
+        "시민은 토론과 투표로 마피아를 찾아냅니다.",
+    )
+
+
 @mafia_command(name="체크리스트", description="참가자별 의심 직업을 기록합니다.")
 @app_commands.guild_only()
 @app_commands.describe(페이지="참가자 5명씩 표시합니다. 기본값은 1페이지입니다.")
