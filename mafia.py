@@ -267,11 +267,24 @@ async def apply_job_room_access(guild: discord.Guild, assignments: dict[int, str
         raise
     return rooms
 
+async def saved_channel(guild, channel_id, *, fresh=False):
+    if channel_id is None:
+        return None
+    channel = None if fresh else guild.get_channel(channel_id)
+    if channel is not None:
+        return channel
+    try:
+        return await guild.fetch_channel(channel_id)
+    except discord.NotFound:
+        return None
+    except discord.InvalidData as error:
+        raise ValueError(f"저장된 마피아 채널({channel_id})의 유형을 확인할 수 없습니다.") from error
+
+
 async def ensure_role_rooms(guild: discord.Guild):
     lock = room_setup_locks.setdefault(guild.id, asyncio.Lock())
     async with lock:
         saved = load_room_ids(guild.id)
-        channels = {channel.id: channel for channel in await guild.fetch_channels()}
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             guild.me: discord.PermissionOverwrite(
@@ -279,7 +292,7 @@ async def ensure_role_rooms(guild: discord.Guild):
                 embed_links=True, attach_files=True,
             ),
         }
-        category = channels.get(saved.get("category"))
+        category = await saved_channel(guild, saved.get("category"), fresh=True)
         if not isinstance(category, discord.CategoryChannel):
             category = await guild.create_category(
                 ROOM_CATEGORY_NAME, overwrites=overwrites, reason="마피아 게임 세팅"
@@ -289,7 +302,7 @@ async def ensure_role_rooms(guild: discord.Guild):
             await category.edit(name=ROOM_CATEGORY_NAME, overwrites=overwrites)
         rooms = {}
         for kind, name in (("mafia", "마피아방"), ("police", "경찰방"), ("doctor", "의사방"), ("ghost", "귀신방")):
-            room = channels.get(saved.get(kind))
+            room = await saved_channel(guild, saved.get(kind), fresh=True)
             if not isinstance(room, discord.TextChannel):
                 room = await guild.create_text_channel(
                     name, category=category, overwrites=overwrites, reason="마피아 직업방 세팅"
@@ -306,8 +319,7 @@ async def ensure_role_rooms(guild: discord.Guild):
 
 async def ensure_main_text_room(guild, category, voice):
     saved = load_room_ids(guild.id)
-    channels = {channel.id: channel for channel in await guild.fetch_channels()}
-    room = channels.get(saved.get("main"))
+    room = await saved_channel(guild, saved.get("main"), fresh=True)
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True),
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
@@ -371,6 +383,9 @@ async def configure_main_channel(interaction: discord.Interaction, 방: discord.
         await set_game_access(interaction.guild, {"phase": "idle"})
         save_night(interaction.guild.id, {"phase": "idle"})
         game_stop_requested(interaction.guild.id, False)
+    except ValueError as error:
+        await interaction.followup.send(str(error), ephemeral=True)
+        return
     except sqlite3.Error:
         await interaction.followup.send("설정을 저장하지 못했습니다. 다시 시도해 주세요.", ephemeral=True)
         return
@@ -1227,10 +1242,9 @@ def random_assignments(participants):
 
 async def game_channels(guild):
     saved = load_room_ids(guild.id)
-    channels = {channel.id: channel for channel in await guild.fetch_channels()}
     result = {}
     for kind in ("main", "mafia", "police", "doctor", "ghost"):
-        channel = channels.get(saved.get(kind))
+        channel = await saved_channel(guild, saved.get(kind))
         if not isinstance(channel, discord.TextChannel):
             raise ValueError("게임방이 없어 진행할 수 없습니다. /세팅을 확인해 주세요.")
         result[kind] = channel
@@ -2134,14 +2148,13 @@ async def force_end_game(interaction: discord.Interaction):
             lobby = load_lobby(guild_id)
             if lobby:
                 save_lobby(guild_id, lobby[0], lobby[1], False, [])
-            channels = {channel.id: channel for channel in await interaction.guild.fetch_channels()}
             saved = load_room_ids(guild_id)
             errors = []
             for kind in ("main", "mafia", "police", "doctor", "ghost"):
-                room = channels.get(saved.get(kind))
-                if not isinstance(room, discord.TextChannel):
-                    continue
                 try:
+                    room = await saved_channel(interaction.guild, saved.get(kind), fresh=True)
+                    if not isinstance(room, discord.TextChannel):
+                        continue
                     await room.edit(overwrites={
                         interaction.guild.default_role: discord.PermissionOverwrite(view_channel=kind == "main", send_messages=False,
                             send_messages_in_threads=False, create_public_threads=False, create_private_threads=False),
@@ -2155,7 +2168,7 @@ async def force_end_game(interaction: discord.Interaction):
                         await post_ghost_intro(room)
                     else:
                         await update_role_room_embed(room, kind)
-                except (discord.HTTPException, OSError, sqlite3.Error):
+                except (discord.HTTPException, OSError, sqlite3.Error, ValueError):
                     errors.append(kind)
                     logging.exception("강제종료 정리 실패: %s / %s", guild_id, kind)
             clear_checklists(guild_id)
@@ -2684,11 +2697,10 @@ async def start_test(interaction: discord.Interaction):
 async def stop_test_locked(guild, state):
     state["test_ending"] = True
     save_night(guild.id,state)
-    channels = {c.id:c for c in await guild.fetch_channels()}
     saved = load_room_ids(guild.id)
     for kind in ("main","mafia","police","doctor","ghost"):
-        room = channels.get(saved.get(kind))
-        if room:
+        room = await saved_channel(guild, saved.get(kind))
+        if isinstance(room, discord.TextChannel):
             await room.purge(limit=None, reason="마피아 임시 테스트 종료")
             if kind == "main":
                 await post_waiting(room)
@@ -2698,7 +2710,7 @@ async def stop_test_locked(guild, state):
                 await update_role_room_embed(room,kind)
     await restore_ghost_mutes(guild)
     for cid, entries in state["test_overwrites"].items():
-        room = channels.get(int(cid))
+        room = await saved_channel(guild, int(cid))
         if room is None:
             continue
         overwrites = {}
