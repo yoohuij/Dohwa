@@ -2004,6 +2004,8 @@ class RoleGuidePages(discord.ui.View):
         self.previous_page.disabled = page == 0
         self.counter.label = f"{page + 1} / {pages}"
         self.next_page.disabled = page == pages - 1
+        for arrow in (self.previous_page, self.next_page):
+            arrow.style = discord.ButtonStyle.secondary if arrow.disabled else discord.ButtonStyle.primary
 
     @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary)
     async def previous_page(self, interaction, button):
