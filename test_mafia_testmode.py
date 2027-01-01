@@ -123,12 +123,22 @@ async def checks():
         await g['revive_test_player'].callback(interaction(3),members[1])
         await g['revive_test_player'].callback(interaction(2),members[3])
         assert g['load_night'](10)==before
-        for phase,muted in [('night',True),('meeting',False),('defense',True)]:
-            members[1].voice=S(channel=rooms['voice'])
-            voiced=dict(revived,phase=phase,speaker_id=2)
-            with patch.dict(g,set_owned_mute=AsyncMock()):
-                await g['sync_member_voice'](members[1],voiced)
-                g['set_owned_mute'].assert_awaited_once_with(members[1],muted)
+        members[1].voice=S(channel=rooms['voice'],mute=False)
+        for testing in (True, False):
+            for phase,alive,muted in [('night',[1],True),('meeting',[1],False),('defense',[1],True),('meeting',[],True)]:
+                voiced=dict(revived,test_mode=testing,phase=phase,alive=alive,speaker_id=2)
+                with patch.dict(g,set_owned_mute=AsyncMock()):
+                    await g['sync_member_voice'](members[1],voiced)
+                    g['set_owned_mute'].assert_awaited_once_with(members[1],False if testing else muted)
+        with patch.object(members[1], 'edit', AsyncMock()) as edit:
+            members[1].voice.mute=True
+            await g['sync_member_voice'](members[1],revived)
+            edit.assert_not_awaited()
+            members[1].voice.mute=False
+            await g['set_owned_mute'](members[1],True)
+            members[1].voice.mute=True
+            await g['sync_member_voice'](members[1],revived)
+            assert edit.await_args.kwargs['mute'] is False
         members[1].voice=None
         for kind in ('아침','밤'):
             await g['send_event'](rooms['main'],kind)

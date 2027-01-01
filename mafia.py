@@ -2426,13 +2426,15 @@ async def sync_member_voice(member, state):
     voice_id = load_room_ids(member.guild.id).get("voice")
     if not member.voice or not member.voice.channel:
         return
-    if state and state.get("test_mode") and member.id not in state.get("test_members", []):
+    if state and state.get("test_mode"):
+        if member.id in state.get("test_members", []):
+            await set_owned_mute(member, False)
         return
     active = state and state["phase"] not in INACTIVE_PHASES and not game_stop_requested(member.guild.id)
     muted = False
     if active and member.voice.channel.id == voice_id and not member.bot:
         phase = state["phase"]
-        muted = member.id not in state.get("alive", []) or (not state.get("test_mode") and opted_out(member.guild.id, member.id))
+        muted = member.id not in state.get("alive", []) or opted_out(member.guild.id, member.id)
         muted = muted or phase in ("starting", "night_preparing", "night", "dawn", "defense_preparing", "execution_preparing")
         muted = muted or (phase == "defense" and member.id != state.get("speaker_id"))
     await set_owned_mute(member, muted)
