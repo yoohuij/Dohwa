@@ -857,8 +857,8 @@ SURVIVAL_IMAGES = ("survival-hospital-awakening.png", "survival-hospital-parody-
 EVENT_CARDS = {
     "밤": ("밤이 되었습니다", "event-night.png", 0x283456),
     "투표 사망": ("{target}이 투표로 사망했습니다", None, 0x751C25),
-    "생존": ("{target}이 살아남았습니다", None, 0xA5D6A7),
-    "사망": ("{target}이 오늘 밤 사망했습니다", "event-death.png", 0x751C25),
+    "생존": ("{target} 님이 살아남았습니다", None, 0xA5D6A7),
+    "사망": ("{target} 님이 사망하였습니다", "event-death.png", 0x751C25),
     "투표": ("투표를 지정해주세요", "event-vote-hands.png", 0xAF803E),
     "최후의 반론": ("최후의 반론", "event-final-defense-standing.png", 0x827380),
     "투표 종료": ("투표가 종료되었습니다", "event-night.png", 0x283456),
@@ -930,11 +930,14 @@ async def main_room(guild_id):
     return channel
 
 
-async def send_event(channel, kind, target="", **kwargs):
+async def send_event(channel, kind, target="", *, day=None, **kwargs):
     embed, files = event_card(kind, target)
     if kind in ("아침", "밤"):
-        kwargs["content"] = f"# {embed.title}"
+        prefix = f"{day}일차 " if kind == "아침" and day is not None else ""
+        kwargs["content"] = f"# {prefix}{embed.title}"
         embed.title = None
+    elif day is not None and kind in ("사망", "생존"):
+        kwargs["content"] = f"# {day}일차"
     if kind == "최후의 반론":
         embed.description = f"{target}님의 최후의 반론입니다.\n이 시간에는 해당 참가자만 발언할 수 있습니다."
     try:
@@ -1417,7 +1420,7 @@ async def finish_night(guild_id):
             state["result"] = {"killed": sorted(result.killed), "saved": sorted(result.saved), "treated_without_attack": sorted(result.treated_without_attack)}
             for uid in result.killed:
                 mark_ghost(state, uid, "밤 사망")
-            state.update(phase="dawn", announced=[])
+            state.update(phase="dawn", announced=[], day=state.get("day", 1) + 1)
             save_night(guild_id, state)
         channel = await main_room(guild_id)
         await set_game_access(channel.guild, state)
@@ -1427,7 +1430,7 @@ async def finish_night(guild_id):
         for kind, uid in events:
             key = f"{kind}:{uid}"
             if key not in state["announced"]:
-                await send_event(channel, kind, f"<@{uid}>")
+                await send_event(channel, kind, f"<@{uid}>", day=state.get("day", 2) if not state["announced"] else None)
                 state["announced"].append(key)
                 save_night(guild_id, state)
         state["morning_results_posted"] = True
@@ -1444,7 +1447,7 @@ async def start_meeting_locked(guild_id, state):
     state["phase"] = "meeting_preparing"
     save_night(guild_id, state)
     if not state.get("morning_results_posted"):
-        await send_event(channel, "아침")
+        await send_event(channel, "아침", day=state.get("day", 2))
         state["morning_results_posted"] = True
         save_night(guild_id, state)
     state["phase"] = "meeting"
@@ -2676,6 +2679,7 @@ async def test_phase(interaction, target):
                 raise ValueError("현재 테스트 패널을 사용해 주세요.")
             state.update(id=uuid4().hex,test_access_pending=True)
             if target == "meeting" and state["phase"] == "night":
+                state["day"] = state.get("day", 1) + 1
                 assignments = {int(uid):("doctor" if role == "tester" and uid in state["doctors"] else role) for uid,role in state["assignments"].items()}
                 result = NightActions(rules_for_state(state),assignments,set(state["alive"]),resolve_kills(state),{int(k):v for k,v in state["doctors"].items()}).resolve()
                 state["test_last_result"] = {"killed":sorted(result.killed),"saved":sorted(result.saved)}
@@ -2705,11 +2709,13 @@ async def test_phase(interaction, target):
                 await send_event(channel,"최후의 반론",f"<@{state['speaker_id']}>")
             elif target == "meeting":
                 result = state.pop("test_last_result",{})
+                day = state.get("day", 1)
                 for kind,key in (("사망","killed"),("생존","saved")):
                     for uid in result.get(key,[]):
-                        await send_event(channel,kind,f"<@{uid}>")
+                        await send_event(channel, kind, f"<@{uid}>", day=day)
+                        day = None
                 if not any(result.values()):
-                    await send_event(channel,"아침")
+                    await send_event(channel, "아침", day=day)
             else:
                 await send_event(channel,"밤")
             await refresh_test_panel(interaction.guild,state)

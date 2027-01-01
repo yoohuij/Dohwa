@@ -78,6 +78,14 @@ async def checks():
             await g['test_phase'](interaction(),target)
             state=g['load_night'](10)
             assert state['phase']==target
+        assert state['day']==2
+        await g['test_phase'](interaction(),'night')
+        await g['test_phase'](interaction(),'meeting')
+        assert rooms['main'].send.call_args.kwargs['content']=='# 3일차 아침이 밝았습니다'
+        await g['test_phase'](interaction(),'meeting')
+        assert g['load_night'](10)['day']==3
+        await g['test_phase'](interaction(),'defense')
+        state=g['load_night'](10)
         state['deadline']=0
         g['save_night'](10,state)
         await g['tick_game'](10)
