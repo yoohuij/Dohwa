@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import discord
 from discord import app_commands
+from mafia import MAFIA_TIMERS
 
 
 LOG = logging.getLogger(__name__)
@@ -19,7 +20,7 @@ REPLACED = (
     '관리자', '업자', '예외설정', '예외설정역할', '예외목록',
     '역할예외설정', '역할예외제거', '예외역할목록', '경고역할', '무법지대지정',
 )
-CATEGORIES = ('역할', '외활', '인증')
+CATEGORIES = ('역할', '외활', '인증', '마피아')
 TIERS = ()
 PAGE_SIZE = 6
 
@@ -45,7 +46,10 @@ for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성
     FIELDS[f'verify_{key}'] = Field(label, 'verification_settings', f'{key}_role', 'role', assignable=True)
 FIELDS['welcome'] = Field('환영 메시지', 'verification_settings', 'welcome', 'message')
 FIELDS['welcome_channel'] = Field('메인채팅방', 'verification_settings', 'welcome_channel', 'text')
+for timer, (label, default, step) in MAFIA_TIMERS.items():
+    FIELDS[f'mafia_{timer}'] = Field(label, 'mafia_timers', 'seconds', 'timer', where=('phase', timer), limit=4)
 PAGES = {
+    '마피아': [('시간 설정', [f'mafia_{key}' for key in MAFIA_TIMERS])],
     '역할': [('권한·프로필 역할', [f'profile_{i}' for i in range(len(ROLE_CATEGORIES))])],
     '외활': [('외활 요청', ['away_channel'])],
     '인증': [('인증 역할·환영 메시지', [key for key in FIELDS if key.startswith('verify_')] + ['welcome_channel', 'welcome'])],
@@ -182,6 +186,12 @@ class PanelFeature:
         ensure_verification(ns['database'])
         from member_logs import ensure_settings
         ensure_settings(ns['database'])
+        with closing(ns['database']()) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS mafia_timers (guild_id INTEGER NOT NULL, phase TEXT NOT NULL, seconds INTEGER NOT NULL CHECK(seconds > 0), PRIMARY KEY(guild_id,phase))')
+
+    def mafia_timers(self, guild_id):
+        with closing(self.ns['database']()) as db:
+            return dict(db.execute('SELECT phase, seconds FROM mafia_timers WHERE guild_id=?', (guild_id,)))
 
     def initialize(self):
         with closing(self.ns['database']()) as db, db:
@@ -230,7 +240,11 @@ class TextModal(discord.ui.Modal):
         field = FIELDS[key]
         super().__init__(title=field.label[:45], timeout=600)
         self.panel, self.key, self.revision = panel, key, panel.revision
-        self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=panel.draft[key] or '', required=False, max_length=field.limit)
+        if field.kind == 'timer':
+            _, default, step = MAFIA_TIMERS[field.where[1]]
+            self.input = discord.ui.TextInput(label=f'{step}~3600초 · {step}초 단위 · 비우면 기본값', default=str(panel.draft[key] or default), required=False, max_length=field.limit)
+        else:
+            self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=panel.draft[key] or '', required=False, max_length=field.limit)
         if key == 'welcome':
             self.input.placeholder = '{user}님, 인증을 완료하셨습니다. 환영합니다!'
         self.add_item(self.input)
@@ -248,7 +262,15 @@ class TextModal(discord.ui.Modal):
         if not panel.feature.allowed(interaction, FIELDS[self.key].permission):
             await interaction.response.send_message('설정 변경 권한이 없습니다.', ephemeral=True)
             return
-        panel.draft[self.key] = self.input.value.strip() or None
+        value = self.input.value.strip() or None
+        field = FIELDS[self.key]
+        if field.kind == 'timer' and value:
+            _, default, step = MAFIA_TIMERS[field.where[1]]
+            if not value.isdecimal() or not step <= int(value) <= 3600 or int(value) % step:
+                await interaction.response.send_message(f'{step}초부터 3600초까지 {step}초 단위로 입력해 주세요.', ephemeral=True)
+                return
+            value = int(value) if int(value) != default else None
+        panel.draft[self.key] = value
         panel.revision += 1
         await panel.redraw(interaction)
 
@@ -334,6 +356,9 @@ class Panel(discord.ui.LayoutView):
 
     def display(self, key, value):
         field = FIELDS[key]
+        if field.kind == 'timer':
+            _, default, step = MAFIA_TIMERS[field.where[1]]
+            return f'{value or default}초 · 기본 {default}초 · {step}초 단위'
         if value is None:
             return '없음'
         if field.kind == 'role':
@@ -418,6 +443,8 @@ class Panel(discord.ui.LayoutView):
                     await self.redraw(interaction)
                 box.add_item(self.menu(tabs, tab_changed))
             _, keys = pages[self.tab]
+            if self.category == '마피아':
+                box.add_item(discord.ui.TextDisplay('### 시간 설정\n다음 모집부터 서버 전체에 적용됩니다. 입력란을 비우면 기본 시간으로 돌아갑니다.'))
             for key in keys:
                 if not self.access[key]:
                     continue
@@ -452,7 +479,7 @@ class Panel(discord.ui.LayoutView):
                         await self.redraw(interaction)
                     box.add_item(discord.ui.ActionRow(self.button('◀ 이전', previous, disabled=self.page == 0), self.button(f'{self.page + 1}/{total}', previous, disabled=True), self.button('다음 ▶', following, disabled=self.page + 1 == total)))
                     box.add_item(self.reference_picker(key, adding=True))
-                elif field.kind == 'message':
+                elif field.kind in ('message', 'timer'):
                     async def edit(interaction, k=key):
                         if not self.feature.allowed(interaction, FIELDS[k].permission):
                             await interaction.response.send_message('변경 권한이 없습니다.', ephemeral=True)
@@ -579,6 +606,7 @@ class Panel(discord.ui.LayoutView):
 
 def install(bot, ns):
     feature = PanelFeature(bot, ns)
+    bot.mafia_timers = feature.mafia_timers
 
     @bot.tree.command(name='설정패널', description='·')
     @app_commands.guild_only()

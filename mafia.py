@@ -1126,7 +1126,7 @@ async def start_execution_vote(channel, state):
             file.close()
     state.update(phase="execution_vote", execution_votes={}, execution_message_id=message.id)
     await set_game_access(channel.guild, state)
-    state["deadline"] = time.time() + EXECUTION_SECONDS
+    state["deadline"] = time.time() + phase_seconds(state, "execution")
     save_night(channel.guild.id, state)
 
 
@@ -1181,6 +1181,27 @@ VOTE_SECONDS = 60
 DEFENSE_SECONDS = 30
 EXECUTION_SECONDS = 30
 RESULT_SECONDS = 30
+MAFIA_TIMERS = {
+    "recruit": ("참가자 모집", RECRUIT_SECONDS, 10),
+    "night": ("밤", NIGHT_SECONDS, 10),
+    "meeting": ("아침 토론", MEETING_SECONDS, 30),
+    "vote": ("지목 투표", VOTE_SECONDS, 10),
+    "defense": ("최후의 반론", DEFENSE_SECONDS, 5),
+    "execution": ("찬반 투표", EXECUTION_SECONDS, 5),
+}
+
+
+def configured_timers(guild_id):
+    read = getattr(bot, "mafia_timers", None)
+    return read(guild_id) if read else {}
+
+
+def phase_seconds(state, key):
+    return state.get("timers", {}).get(key, MAFIA_TIMERS[key][1])
+
+
+def timer_summary(timers):
+    return " · ".join(f"{label} {timers.get(key, default)}초" for key, (label, default, _) in MAFIA_TIMERS.items())
 
 
 def winner_of(state):
@@ -1328,13 +1349,15 @@ async def start_game(interaction):
                 permissions = room.permissions_for(interaction.guild.me)
                 if not all(getattr(permissions, name) for name in ("view_channel", "send_messages", "read_message_history", "embed_links", "attach_files", "manage_messages", "manage_roles")):
                     raise ValueError("봇의 채널 권한과 메시지 관리·역할 관리 권한을 확인해 주세요.")
-            deadline = time.time() + RECRUIT_SECONDS
+            timers = configured_timers(interaction.guild_id)
+            duration = timers.get("recruit", RECRUIT_SECONDS)
+            deadline = time.time() + duration
             embed = recruitment_embed(interaction.message, [])
             embed.description += f"\n모집 마감: <t:{int(deadline)}:R>"
             await interaction.message.edit(embed=embed, view=RecruitmentView())
             save_lobby(interaction.guild_id, lobby[0], lobby[1], True, [])
-            save_night(interaction.guild_id, {"phase": "recruiting", "deadline": deadline, "id": uuid4().hex, "game_id": uuid4().hex})
-            await interaction.followup.send("60초 동안 참가자를 모집합니다. 마감 때 6명 이상이면 즉시 시작합니다.", ephemeral=True)
+            save_night(interaction.guild_id, {"phase": "recruiting", "deadline": deadline, "timers": timers, "id": uuid4().hex, "game_id": uuid4().hex})
+            await interaction.followup.send(f"{duration}초 동안 참가자를 모집합니다. 마감 때 6명 이상이면 즉시 시작합니다.", ephemeral=True)
         except (ValueError, discord.HTTPException, sqlite3.Error) as error:
             await interaction.followup.send(str(error) if isinstance(error, ValueError) else "모집을 시작하지 못했습니다. 봇 권한을 확인해 주세요.", ephemeral=True)
 
@@ -1402,7 +1425,7 @@ async def complete_night_start_locked(guild_id, state):
         notice_message = await send_event(channel, "밤", view=MyRoleView())
     state["night_message_id"] = notice_message.id
     state["night_heading"] = "" if notice and notice[0] == "투표 사망" else "# 밤이 되었습니다"
-    state.update(phase="night", deadline=time.time() + NIGHT_SECONDS)
+    state.update(phase="night", deadline=time.time() + phase_seconds(state, "night"))
     save_night(guild_id, state)
 
 
@@ -1452,7 +1475,7 @@ async def start_meeting_locked(guild_id, state):
         save_night(guild_id, state)
     state["phase"] = "meeting"
     await set_game_access(channel.guild, state)
-    state["meeting_deadline"] = time.time() + MEETING_SECONDS
+    state["meeting_deadline"] = time.time() + phase_seconds(state, "meeting")
     save_night(guild_id, state)
     message = await channel.send(phase_status(state))
     state["meeting_message_id"] = message.id
@@ -1474,7 +1497,7 @@ async def start_vote_locked(guild_id, state):
     message = await send_event(channel, "투표", view=LiveVoteView())
     state.update(phase="voting", votes={}, vote_id=uuid4().hex, vote_message_id=message.id)
     await set_game_access(channel.guild, state)
-    state["deadline"] = time.time() + VOTE_SECONDS
+    state["deadline"] = time.time() + phase_seconds(state, "vote")
     save_night(guild_id, state)
 
 
@@ -1495,7 +1518,7 @@ async def finish_vote(guild_id):
         state["defense_message_id"] = message.id
         state["phase"] = "defense"
         await set_game_access(channel.guild, state)
-        state["deadline"] = time.time() + DEFENSE_SECONDS
+        state["deadline"] = time.time() + phase_seconds(state, "defense")
         save_night(guild_id, state)
 
 
@@ -1949,19 +1972,24 @@ class ChecklistPages(discord.ui.View):
             self.add_item(button)
 
 
-async def send_mafia_guide(interaction: discord.Interaction, filename: str, description: str):
+async def send_mafia_guide(interaction: discord.Interaction, filename: str, description: str, content=None):
     with closing(discord.File(ASSET_DIR / filename, description=description)) as guide:
-        await interaction.response.send_message(file=guide, ephemeral=True)
+        await interaction.response.send_message(content=content, file=guide, ephemeral=True)
 
 
 @mafia_command(name="규칙설명", description="게임 진행과 승리 조건을 확인합니다.")
 @app_commands.guild_only()
 async def show_mafia_rules(interaction: discord.Interaction):
+    state = load_night(interaction.guild_id) or {}
+    active = state.get("phase", "idle") not in ("idle", "finished") and not state.get("test_mode")
+    timers = state.get("timers", {}) if active else configured_timers(interaction.guild_id)
+    title = "이번 게임" if active else "다음 게임"
     await send_mafia_guide(
         interaction, "guide-rules.jpg",
         "60초간 6명 이상 모집 후 직업을 무작위로 배정합니다. 밤 90초, 토론 3분, 지목 투표 60초. "
         "최다 득표자가 한 명이면 반론 30초 후 찬반 투표 30초 동안 찬성이 더 많을 때만 처형합니다. "
         "마피아가 전멸하면 시민 팀이, 마피아가 나머지 생존자 수 이상이면 마피아가 승리합니다.",
+        content=f"**{title} 시간 설정** (그림은 기본값)\n{timer_summary(timers)}" if timers else None,
     )
 
 
